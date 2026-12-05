@@ -54,7 +54,7 @@ public class SpatialActivity extends Activity {
         System.loadLibrary("dsw_spatial");
     }
 
-    private native void nativeStart();
+    private native void nativeStart(Context appContext);
     private native void nativeStop();
     private native void nativeRecenter();
     private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
@@ -74,19 +74,32 @@ public class SpatialActivity extends Activity {
             decoderSlots[i] = new PanelDecoderSlot(i);
         }
 
-        Log.i(TAG_XR, "SpatialActivity onCreate — starting native OpenXR SixDof engine");
-        nativeStart();
+        Log.i(TAG_XR, "SpatialActivity onCreate — ready for OpenXR SixDof lifecycle");
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         enterImmersiveMode();
+        Log.i(TAG_XR, "SpatialActivity onResume — starting native OpenXR SixDof engine");
+        nativeStart(getApplicationContext());
+    }
+
+    @Override
+    protected void onPause() {
+        Log.i(TAG_XR, "SpatialActivity onPause — pausing native OpenXR engine cleanly");
+        nativeStop();
+        for (int i = 0; i < MAX_PANELS; i++) {
+            if (decoderSlots[i] != null) {
+                decoderSlots[i].releaseAll();
+            }
+        }
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        Log.i(TAG_XR, "SpatialActivity onDestroy — stopping native engine & decoders");
+        Log.i(TAG_XR, "SpatialActivity onDestroy — final cleanup");
         nativeStop();
         for (int i = 0; i < MAX_PANELS; i++) {
             if (decoderSlots[i] != null) {
@@ -99,7 +112,10 @@ public class SpatialActivity extends Activity {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_R || keyCode == KeyEvent.KEYCODE_F12) {
+        if (keyCode == KeyEvent.KEYCODE_R
+                || keyCode == KeyEvent.KEYCODE_F12
+                || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_DPAD_CENTER) {
             nativeRecenter();
             return true;
         }

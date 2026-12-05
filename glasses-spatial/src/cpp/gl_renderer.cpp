@@ -59,26 +59,26 @@ void main() {
     float hovered = uState.x;
     float selected = uState.y;
 
-    // Subtle luminous tint inside panel (low brightness so real world stays comfortably visible)
-    vec3 col = uAccent * (0.06 + 0.04 * hovered + 0.03 * selected);
+    // Luminous translucent glass tint (clearly visible through optical waveguides while staying see-through)
+    vec3 col = uAccent * (0.14 + 0.08 * hovered + 0.06 * selected);
 
     // Fine spatial grid lines (makes 6DoF zero-drift head-locking immediately obvious!)
     vec2 gridUV = vUV * vec2(12.0, 7.0);
     vec2 gf = abs(fract(gridUV - 0.5) - 0.5) / fwidth(gridUV);
     float gridLine = 1.0 - min(min(gf.x, gf.y), 1.0);
-    col += uAccent * gridLine * 0.14;
+    col += uAccent * gridLine * 0.28;
 
     // Top status bar stripe
     if (vUV.y < 0.065) {
-        col += uAccent * (0.20 + 0.12 * selected);
+        col += uAccent * (0.34 + 0.16 * selected);
     }
 
     // Center crosshair diamond to verify parallax/6DoF depth stability
     vec2 cp = centered;
-    float crossH = smoothstep(0.008, 0.002, abs(cp.y)) * smoothstep(0.08, 0.06, abs(cp.x));
-    float crossV = smoothstep(0.008, 0.002, abs(cp.x)) * smoothstep(0.08, 0.06, abs(cp.y));
-    float ring = smoothstep(0.010, 0.003, abs(length(cp) - 0.14));
-    col += uAccent * (max(crossH, crossV) * 0.65 + ring * 0.45);
+    float crossH = smoothstep(0.010, 0.002, abs(cp.y)) * smoothstep(0.09, 0.07, abs(cp.x));
+    float crossV = smoothstep(0.010, 0.002, abs(cp.x)) * smoothstep(0.09, 0.07, abs(cp.y));
+    float ring = smoothstep(0.012, 0.003, abs(length(cp) - 0.15));
+    col += uAccent * (max(crossH, crossV) * 0.85 + ring * 0.65);
 
     // Panel ID pips at top-left (1..4 bright dots so you know which screen slot is which)
     int count = int(uState.z) + 1;

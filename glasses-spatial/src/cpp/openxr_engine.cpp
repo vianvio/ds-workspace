@@ -63,13 +63,22 @@ struct HeadSnapshot {
 
 class OpenXREngine {
 public:
-    void start(JavaVM* vm, jobject activityObj) {
+    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj) {
         std::lock_guard<std::mutex> lk(lifeMu_);
+        // If previous threads exited asynchronously (e.g., after XR_SESSION_STATE_LOSS_PENDING),
+        // join and reset them cleanly before starting a fresh session!
         if (running_.load()) return;
+        if (renderThread_.joinable()) renderThread_.join();
+        if (netThread_.joinable()) netThread_.join();
 
         vm_ = vm;
         JNIEnv* env = nullptr;
         if (vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env) {
+            if (!appContextGlobal_ && appCtxObj) {
+                appContextGlobal_ = env->NewGlobalRef(appCtxObj);
+            }
+            if (activityGlobal_) { env->DeleteGlobalRef(activityGlobal_); activityGlobal_ = nullptr; }
+            if (activityClassGlobal_) { env->DeleteGlobalRef(activityClassGlobal_); activityClassGlobal_ = nullptr; }
             activityGlobal_ = env->NewGlobalRef(activityObj);
             jclass cls = env->GetObjectClass(activityObj);
             activityClassGlobal_ = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
@@ -80,6 +89,11 @@ public:
             onFocusedOnceMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeSixDofFocused", "()V");
         }
 
+        sessionState_ = XR_SESSION_STATE_UNKNOWN;
+        sessionRunning_ = false;
+        focusedNotified_ = false;
+        fovLogged_ = false;
+        recenterRequested_.store(true);
         running_.store(true);
         netThread_ = std::thread(&OpenXREngine::netServerLoop, this);
         renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
@@ -87,7 +101,6 @@ public:
 
     void stop() {
         std::lock_guard<std::mutex> lk(lifeMu_);
-        if (!running_.load()) return;
         running_.store(false);
 
         if (listenFD_ >= 0) {
@@ -182,25 +195,30 @@ private:
     }
 
     bool initOpenXR(JNIEnv* env) {
-        // 1. Mandatory Khronos Android loader initialization
-        PFN_xrInitializeLoaderKHR pfnInitLoader = nullptr;
-        XrResult res = xrGetInstanceProcAddr(
-            XR_NULL_HANDLE, "xrInitializeLoaderKHR",
-            reinterpret_cast<PFN_xrVoidFunction*>(&pfnInitLoader)
-        );
-        if (XR_FAILED(res) || !pfnInitLoader) {
-            LOGE("xrInitializeLoaderKHR lookup failed: %d", (int)res);
-            return false;
+        // 1. Mandatory Khronos Android loader initialization (once per process)
+        static bool s_loaderInitialized = false;
+        if (!s_loaderInitialized) {
+            PFN_xrInitializeLoaderKHR pfnInitLoader = nullptr;
+            XrResult res = xrGetInstanceProcAddr(
+                XR_NULL_HANDLE, "xrInitializeLoaderKHR",
+                reinterpret_cast<PFN_xrVoidFunction*>(&pfnInitLoader)
+            );
+            if (XR_FAILED(res) || !pfnInitLoader) {
+                LOGE("xrInitializeLoaderKHR lookup failed: %d", (int)res);
+                return false;
+            }
+            XrLoaderInitInfoAndroidKHR loaderInfo{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+            loaderInfo.applicationVM = vm_;
+            loaderInfo.applicationContext = appContextGlobal_ ? appContextGlobal_ : activityGlobal_;
+            res = pfnInitLoader(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo));
+            if (XR_FAILED(res)) {
+                LOGE("xrInitializeLoaderKHR failed: %d", (int)res);
+                return false;
+            }
+            s_loaderInitialized = true;
+            LOGI("OpenXR Android loader initialized cleanly!");
         }
-        XrLoaderInitInfoAndroidKHR loaderInfo{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
-        loaderInfo.applicationVM = vm_;
-        loaderInfo.applicationContext = activityGlobal_;
-        res = pfnInitLoader(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&loaderInfo));
-        if (XR_FAILED(res)) {
-            LOGE("xrInitializeLoaderKHR failed: %d", (int)res);
-            return false;
-        }
-        LOGI("OpenXR Android loader initialized cleanly!");
+        XrResult res = XR_SUCCESS;
 
         // 2. Enumerate runtime extensions
         uint32_t extCount = 0;
@@ -918,6 +936,7 @@ private:
     int listenFD_ = -1;
 
     JavaVM* vm_ = nullptr;
+    jobject appContextGlobal_ = nullptr;
     jobject activityGlobal_ = nullptr;
     jclass activityClassGlobal_ = nullptr;
     jmethodID onAttachSurfaceTexMethod_ = nullptr;
@@ -959,10 +978,10 @@ static OpenXREngine g_engine;
 } // namespace
 
 extern "C" JNIEXPORT void JNICALL
-Java_dev_dsworkspace_spatial_SpatialActivity_nativeStart(JNIEnv* env, jobject thiz) {
+Java_dev_dsworkspace_spatial_SpatialActivity_nativeStart(JNIEnv* env, jobject thiz, jobject appCtx) {
     JavaVM* vm = nullptr;
     env->GetJavaVM(&vm);
-    g_engine.start(vm, thiz);
+    g_engine.start(vm, thiz, appCtx);
 }
 
 extern "C" JNIEXPORT void JNICALL
