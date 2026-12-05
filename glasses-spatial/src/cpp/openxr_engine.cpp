@@ -693,12 +693,16 @@ private:
                                 curQti.z * stillAnchorQti_.z + curQti.w * stillAnchorQti_.w
                             );
                             float angleDeg = 2.0f * std::acos(std::clamp(dotVal, 0.0f, 1.0f)) * 57.2958f;
-                            if (angleDeg > 0.35f) {
+                            // While worn, natural head sway (>0.5 deg) keeps screen awake.
+                            // Once stationary on a desk, ignore tiny desk vibrations (<3.0 deg)
+                            // so it reliably sleeps; waking from sleep is strictly via power button.
+                            float thresholdDeg = screenKeepOnActive_ ? 0.50f : 3.00f;
+                            if (angleDeg > thresholdDeg) {
                                 stillAnchorQti_ = curQti;
                                 lastMotionTime_ = nowClock;
                                 if (!screenKeepOnActive_) {
                                     screenKeepOnActive_ = true;
-                                    LOGI("Head motion detected (%.2f deg) — re-enabling FLAG_KEEP_SCREEN_ON", angleDeg);
+                                    LOGI("Significant motion detected (%.2f deg) — re-enabling FLAG_KEEP_SCREEN_ON", angleDeg);
                                     if (env && activityGlobal_ && onKeepScreenOnMethod_) {
                                         env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_TRUE);
                                     }
