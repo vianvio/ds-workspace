@@ -74,6 +74,21 @@ int main() {
     assert(approx(snap[0].position.y, 0.2f, 0.02f));
     assert(approx(snap[0].position.z, -2.0f, 0.02f));
 
-    std::printf("ALL 7 spatial_workspace C++ unit tests PASSED!\n");
+    // 8. Yaw drift compensation cancels both +12 deg and -18 deg ESKF drift across +45 deg pitch
+    {
+        float trueYaw = 0.25f;
+        float pitch = 0.78f; // +45 deg looking up
+        for (float drift : {0.21f, -0.32f}) {
+            Quat driftedHead = quatFromYawPitch(trueYaw + drift, pitch);
+            Quat compensated = quatMultiply(quatFromAxisY(-drift), driftedHead);
+            Vec3 fwd = normalize(rotateByQuat(compensated, {0.0f, 0.0f, -1.0f}));
+            float recoveredYaw = std::atan2(-fwd.x, -fwd.z);
+            float recoveredPitch = std::asin(fwd.y);
+            assert(approx(wrapAnglePi(recoveredYaw - trueYaw), 0.0f, 1e-3f));
+            assert(approx(recoveredPitch, pitch, 1e-3f));
+        }
+    }
+
+    std::printf("ALL 8 spatial_workspace C++ unit tests PASSED!\n");
     return 0;
 }

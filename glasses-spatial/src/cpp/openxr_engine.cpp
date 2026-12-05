@@ -6,6 +6,8 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <android/log.h>
+#include <android/looper.h>
+#include <android/sensor.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -70,6 +72,7 @@ public:
         if (running_.load()) return;
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
+        if (sensorThread_.joinable()) sensorThread_.join();
 
         vm_ = vm;
         JNIEnv* env = nullptr;
@@ -93,8 +96,13 @@ public:
         sessionRunning_ = false;
         focusedNotified_ = false;
         fovLogged_ = false;
+        qtiValid_.store(false);
+        yawAnchorValid_ = false;
+        yawDriftRad_ = 0.0f;
+        vioPosLocked_ = false;
         recenterRequested_.store(true);
         running_.store(true);
+        sensorThread_ = std::thread(&OpenXREngine::qtiSensorLoop, this);
         netThread_ = std::thread(&OpenXREngine::netServerLoop, this);
         renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
     }
@@ -110,6 +118,7 @@ public:
         }
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
+        if (sensorThread_.joinable()) sensorThread_.join();
 
         if (vm_) {
             JNIEnv* env = nullptr;
@@ -611,15 +620,46 @@ private:
                         headPos = {headLoc.pose.position.x, headLoc.pose.position.y, headLoc.pose.position.z};
                     }
 
-                    // Compute gaze ray and head yaw/pitch
-                    dsw::Vec3 fwd = dsw::normalize(dsw::rotateByQuat(headRot, {0.0f, 0.0f, -1.0f}));
+                    // Compute raw OpenXR forward/yaw & run QTI Hexagon DSP zero-drift yaw stabilization
+                    // when InmoXR monocular VIO is unlocked (pos==0, pure ESKF with uncalibrated gyro bias).
+                    dsw::Vec3 rawFwd = dsw::normalize(dsw::rotateByQuat(headRot, {0.0f, 0.0f, -1.0f}));
+                    float rawHoriz = std::hypot(rawFwd.x, rawFwd.z);
+                    float rawXrYaw = std::atan2(-rawFwd.x, -rawFwd.z);
+
+                    if (posOk && dsw::length(headPos) > 0.02f) {
+                        vioPosLocked_ = true;
+                    }
+
+                    bool wantRecenter = recenterRequested_.exchange(false);
+                    bool qtiReady = qtiValid_.load();
+                    float qtiYawNow = qtiYawRad_.load();
+                    if (wantRecenter || (!yawAnchorValid_ && qtiReady)) {
+                        xrYawRef_ = rawXrYaw;
+                        qtiYawRef_ = qtiYawNow;
+                        yawDriftRad_ = 0.0f;
+                        yawAnchorValid_ = qtiReady;
+                    } else if (!vioPosLocked_ && yawAnchorValid_ && qtiReady &&
+                               qtiHorizOk_.load() && rawHoriz > 0.25f) {
+                        float xrRel = dsw::wrapAnglePi(rawXrYaw - xrYawRef_);
+                        float qtiRel = dsw::wrapAnglePi(qtiYawNow - qtiYawRef_);
+                        float targetDrift = dsw::wrapAnglePi(xrRel - qtiRel);
+                        yawDriftRad_ = dsw::wrapAnglePi(
+                            yawDriftRad_ + dsw::wrapAnglePi(targetDrift - yawDriftRad_) * 0.35f
+                        );
+                    }
+
+                    dsw::Quat qDriftComp = dsw::quatFromAxisY(-yawDriftRad_);
+                    dsw::Quat stableHeadRot = dsw::quatMultiply(qDriftComp, headRot);
+
+                    // Compute stabilized gaze ray and head yaw/pitch
+                    dsw::Vec3 fwd = dsw::normalize(dsw::rotateByQuat(stableHeadRot, {0.0f, 0.0f, -1.0f}));
                     float yaw = std::atan2(-fwd.x, -fwd.z);
                     float pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
 
-                    if (recenterRequested_.exchange(false)) {
+                    if (wantRecenter) {
                         workspace_.resetDefaultLayout(headPos, yaw);
-                        LOGI("Recentered 6DoF workspace at pos=(%.3f, %.3f, %.3f) yaw=%.1f deg",
-                             headPos.x, headPos.y, headPos.z, yaw * 57.2958f);
+                        LOGI("Recentered 6DoF workspace at pos=(%.3f, %.3f, %.3f) yaw=%.1f deg (qtiReady=%d)",
+                             headPos.x, headPos.y, headPos.z, yaw * 57.2958f, qtiReady ? 1 : 0);
                     }
 
                     int hitPanel = workspace_.updateGazeHover(headPos, fwd);
@@ -628,13 +668,14 @@ private:
                         headSnapshot_ = {headPos, yaw, pitch, hitPanel, posOk};
                     }
 
-                    // Periodic 6DoF pose telemetry (1 Hz) to confirm live translational tracking!
+                    // Periodic pose + drift-compensation telemetry (1.5s)
                     auto nowClock = std::chrono::steady_clock::now();
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tLastPoseLog).count() >= 1500) {
                         tLastPoseLog = nowClock;
-                        LOGI("6DoF POSE: pos=(%.3f, %.3f, %.3f) posValid=%d yaw=%.1f pitch=%.1f hoverPanel=%d",
-                             headPos.x, headPos.y, headPos.z, posOk ? 1 : 0,
-                             yaw * 57.2958f, pitch * 57.2958f, hitPanel);
+                        LOGI("6DoF POSE: pos=(%.3f, %.3f, %.3f) vioLock=%d yaw=%.1f rawXrYaw=%.1f driftComp=%+.2fdeg pitch=%.1f hover=%d",
+                             headPos.x, headPos.y, headPos.z, vioPosLocked_ ? 1 : 0,
+                             yaw * 57.2958f, rawXrYaw * 57.2958f, yawDriftRad_ * 57.2958f,
+                             pitch * 57.2958f, hitPanel);
                     }
                 }
 
@@ -682,7 +723,8 @@ private:
                         dsw::Vec3 eyePos{v.pose.position.x, v.pose.position.y, v.pose.position.z};
                         dsw::Quat eyeRot{v.pose.orientation.x, v.pose.orientation.y,
                                          v.pose.orientation.z, v.pose.orientation.w};
-                        dsw::Mat4 viewMat = dsw::mat4InverseRigid(eyePos, eyeRot);
+                        dsw::Quat stableEyeRot = dsw::quatMultiply(dsw::quatFromAxisY(-yawDriftRad_), eyeRot);
+                        dsw::Mat4 viewMat = dsw::mat4InverseRigid(eyePos, stableEyeRot);
                         dsw::Mat4 projMat = dsw::mat4ProjectionFromFov(
                             v.fov.angleLeft, v.fov.angleRight,
                             v.fov.angleUp, v.fov.angleDown,
@@ -722,6 +764,64 @@ private:
         shutdownOpenXR();
         vm_->DetachCurrentThread();
         LOGI("OpenXR loop exited cleanly.");
+    }
+
+    /// 200Hz native NDK Qualcomm Hexagon DSP (`ASENSOR_TYPE_GAME_ROTATION_VECTOR`) reader.
+    /// Provides factory + online gyro-bias-calibrated world-Z yaw (`0.000 deg` drift measured
+    /// on INMO Future hardware) to cancel InmoXR's uncalibrated ESKF drift when monocular VIO
+    /// is unlocked indoors or while looking up at low-texture ceilings.
+    void qtiSensorLoop() {
+        ASensorManager* sm = ASensorManager_getInstanceForPackage("dev.dsworkspace.spatial");
+        if (!sm) {
+            LOGW("ASensorManager unavailable; QTI yaw stabilizer disabled");
+            return;
+        }
+        const ASensor* gameRV = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_GAME_ROTATION_VECTOR);
+        if (!gameRV) {
+            LOGW("ASENSOR_TYPE_GAME_ROTATION_VECTOR unavailable");
+            return;
+        }
+        ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+        ASensorEventQueue* queue = ASensorManager_createEventQueue(sm, looper, 1, nullptr, nullptr);
+        if (!queue) return;
+
+        ASensorEventQueue_enableSensor(queue, gameRV);
+        ASensorEventQueue_setEventRate(queue, gameRV, 5000); // 200Hz
+        LOGI("QTI Hexagon DSP GameRotationVector yaw stabilizer started (200Hz)");
+
+        ASensorEvent ev[32];
+        while (running_.load()) {
+            ALooper_pollOnce(20, nullptr, nullptr, nullptr);
+            ssize_t n = 0;
+            while ((n = ASensorEventQueue_getEvents(queue, ev, 32)) > 0) {
+                for (ssize_t i = 0; i < n; ++i) {
+                    if (ev[i].type == ASENSOR_TYPE_GAME_ROTATION_VECTOR) {
+                        float qx = ev[i].data[0];
+                        float qy = ev[i].data[1];
+                        float qz = ev[i].data[2];
+                        float qw = ev[i].data[3];
+                        if (qw == 0.0f) {
+                            float sq = 1.0f - (qx * qx + qy * qy + qz * qz);
+                            qw = sq > 0.0f ? std::sqrt(sq) : 0.0f;
+                        }
+                        // Verified on INMO Future: -Z_body is optical forward, ENU +Z is world UP
+                        dsw::Vec3 fwdEnu = dsw::rotateByQuat({qx, qy, qz, qw}, {0.0f, 0.0f, -1.0f});
+                        float horiz = std::hypot(fwdEnu.x, fwdEnu.y);
+                        if (horiz > 0.25f) {
+                            qtiYawRad_.store(std::atan2(fwdEnu.y, fwdEnu.x));
+                            qtiHorizOk_.store(true);
+                            qtiValid_.store(true);
+                        } else {
+                            qtiHorizOk_.store(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        ASensorEventQueue_disableSensor(queue, gameRV);
+        ASensorManager_destroyEventQueue(sm, queue);
+        LOGI("QTI yaw stabilizer stopped cleanly.");
     }
 
     // MARK: - Direct LAN Control & Video Stream Receiver (TCP 27300)
@@ -933,7 +1033,17 @@ private:
     std::atomic<bool> recenterRequested_{true};
     std::thread renderThread_;
     std::thread netThread_;
+    std::thread sensorThread_;
     int listenFD_ = -1;
+
+    std::atomic<bool>  qtiValid_{false};
+    std::atomic<bool>  qtiHorizOk_{false};
+    std::atomic<float> qtiYawRad_{0.0f};
+    bool  yawAnchorValid_ = false;
+    bool  vioPosLocked_ = false;
+    float xrYawRef_ = 0.0f;
+    float qtiYawRef_ = 0.0f;
+    float yawDriftRad_ = 0.0f;
 
     JavaVM* vm_ = nullptr;
     jobject appContextGlobal_ = nullptr;

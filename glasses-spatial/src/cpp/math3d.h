@@ -76,6 +76,28 @@ inline Quat quatFromYawPitch(float yawRad, float pitchRad) {
     };
 }
 
+inline Quat quatFromAxisY(float angleRad) {
+    float h = angleRad * 0.5f;
+    return {0.0f, std::sin(h), 0.0f, std::cos(h)};
+}
+
+inline Quat quatMultiply(const Quat& a, const Quat& b) {
+    return {
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+}
+
+inline float wrapAnglePi(float a) {
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    while (a > kPi) a -= kTwoPi;
+    while (a < -kPi) a += kTwoPi;
+    return a;
+}
+
 inline Mat4 mat4Multiply(const Mat4& a, const Mat4& b) {
     Mat4 out;
     for (int col = 0; col < 4; ++col) {
