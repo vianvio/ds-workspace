@@ -1,0 +1,523 @@
+package dev.dsworkspace.spatial;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.graphics.ImageFormat;
+import android.graphics.SurfaceTexture;
+import android.hardware.camera2.CameraAccessException;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.util.Log;
+import android.util.Size;
+import android.view.KeyEvent;
+import android.view.Surface;
+import android.view.View;
+import android.view.WindowManager;
+
+import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Pure native OpenXR 6DoF Spatial Workspace Activity for INMO Future.
+ *
+ * Responsibilities:
+ * 1. Hosts the native C++ OpenXR + GLES3 6DoF multi-screen engine (`libdsw_spatial.so`).
+ * 2. Manages up to 4 zero-copy `MediaCodec -> SurfaceTexture -> GL_TEXTURE_EXTERNAL_OES`
+ *    hardware video decoders for streaming Mac virtual displays and RustDesk windows.
+ * 3. Runs a lightweight one-shot Camera2 concurrency PoC once 6DoF OpenXR reaches FOCUSED
+ *    state, verifying whether the 16MP first-person camera can stream simultaneously with
+ *    INMO's VIO 6DoF runtime (de-risking Phase 3 hand-gesture tracking).
+ */
+public class SpatialActivity extends Activity {
+    private static final String TAG_XR = "DSW_XR";
+    private static final String TAG_DEC = "DSW_DEC";
+    private static final String TAG_CAM = "DSW_CAM";
+    private static final int MAX_PANELS = 4;
+
+    static {
+        System.loadLibrary("openxr_loader");
+        System.loadLibrary("dsw_spatial");
+    }
+
+    private native void nativeStart();
+    private native void nativeStop();
+    private native void nativeRecenter();
+    private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
+
+    private final PanelDecoderSlot[] decoderSlots = new PanelDecoderSlot[MAX_PANELS];
+    private final AtomicBoolean cameraProbeStarted = new AtomicBoolean(false);
+    private HandlerThread cameraThread;
+    private Handler cameraHandler;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        enterImmersiveMode();
+
+        for (int i = 0; i < MAX_PANELS; i++) {
+            decoderSlots[i] = new PanelDecoderSlot(i);
+        }
+
+        Log.i(TAG_XR, "SpatialActivity onCreate — starting native OpenXR SixDof engine");
+        nativeStart();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        enterImmersiveMode();
+    }
+
+    @Override
+    protected void onDestroy() {
+        Log.i(TAG_XR, "SpatialActivity onDestroy — stopping native engine & decoders");
+        nativeStop();
+        for (int i = 0; i < MAX_PANELS; i++) {
+            if (decoderSlots[i] != null) {
+                decoderSlots[i].releaseAll();
+            }
+        }
+        stopCameraThread();
+        super.onDestroy();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_R || keyCode == KeyEvent.KEYCODE_F12) {
+            nativeRecenter();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    private void enterImmersiveMode() {
+        View decor = getWindow().getDecorView();
+        if (decor != null) {
+            decor.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // JNI Callbacks from `openxr_engine.cpp`
+    // -------------------------------------------------------------------------
+
+    /** Called on GL/XR render thread once GLES3 OES textures are allocated. */
+    public void onNativeAttachPanelTexture(int panelId, int oesTexId) {
+        if (panelId < 0 || panelId >= MAX_PANELS) return;
+        decoderSlots[panelId].attachTexture(oesTexId);
+    }
+
+    /** Called once per eye-pair frame on the GL/XR render thread. */
+    public void onNativeUpdateVideoTextures() {
+        for (int i = 0; i < MAX_PANELS; i++) {
+            PanelDecoderSlot slot = decoderSlots[i];
+            if (slot != null && slot.updateTexImageIfReady()) {
+                if (!slot.notifiedReady) {
+                    slot.notifiedReady = true;
+                    nativeNotifyVideoReady(i, slot.aspectRatio);
+                }
+            }
+        }
+    }
+
+    /** Called on TCP receiver thread when Mac hub sends MSG_VIDEO_CONFIG. */
+    public void onNativeVideoConfig(int panelId, int codecFlags, int width, int height, byte[] csd) {
+        if (panelId < 0 || panelId >= MAX_PANELS) return;
+        boolean isHevc = (codecFlags & 0x1) != 0;
+        decoderSlots[panelId].configure(isHevc, width, height, csd);
+    }
+
+    /** Called on TCP receiver thread when Mac hub sends MSG_VIDEO_FRAME. */
+    public void onNativeVideoFrame(int panelId, int frameFlags, byte[] data) {
+        if (panelId < 0 || panelId >= MAX_PANELS) return;
+        boolean isKeyFrame = (frameFlags & 0x1) != 0;
+        decoderSlots[panelId].decodeFrame(data, isKeyFrame);
+    }
+
+    /** Called once on GL/XR thread when OpenXR session reaches FOCUSED state. */
+    public void onNativeSixDofFocused() {
+        if (!cameraProbeStarted.compareAndSet(false, true)) return;
+        Log.i(TAG_CAM, "6DoF FOCUSED reached — scheduling Phase 3 Camera2 concurrency PoC in 2.5s");
+        cameraThread = new HandlerThread("DSWCameraProbe");
+        cameraThread.start();
+        cameraHandler = new Handler(cameraThread.getLooper());
+        cameraHandler.postDelayed(this::runCameraConcurrencyProbe, 2500);
+    }
+
+    // -------------------------------------------------------------------------
+    // Zero-Copy MediaCodec -> SurfaceTexture Decoder Slot
+    // -------------------------------------------------------------------------
+
+    private final class PanelDecoderSlot {
+        final int panelId;
+        final Object lock = new Object();
+        final AtomicBoolean frameAvailable = new AtomicBoolean(false);
+
+        SurfaceTexture surfaceTexture;
+        Surface surface;
+        MediaCodec codec;
+        int width = 0;
+        int height = 0;
+        boolean isHevc = false;
+        volatile float aspectRatio = 16.0f / 9.0f;
+        volatile boolean notifiedReady = false;
+        long ptsUs = 0;
+        long decodedFrames = 0;
+
+        PanelDecoderSlot(int panelId) {
+            this.panelId = panelId;
+        }
+
+        void attachTexture(int oesTexId) {
+            synchronized (lock) {
+                releaseSurfaceLocked();
+                surfaceTexture = new SurfaceTexture(oesTexId);
+                surfaceTexture.setOnFrameAvailableListener(st -> frameAvailable.set(true));
+                surface = new Surface(surfaceTexture);
+                Log.i(TAG_DEC, "Panel " + panelId + " attached SurfaceTexture to OES tex=" + oesTexId);
+            }
+        }
+
+        void configure(boolean hevc, int w, int h, byte[] csd) {
+            synchronized (lock) {
+                if (surface == null) {
+                    Log.w(TAG_DEC, "Panel " + panelId + " configure skipped: Surface not attached yet");
+                    return;
+                }
+                if (w < 64 || h < 64) {
+                    Log.w(TAG_DEC, "Panel " + panelId + " invalid video dims " + w + "x" + h);
+                    return;
+                }
+                releaseCodecLocked();
+
+                this.isHevc = hevc;
+                this.width = w;
+                this.height = h;
+                this.aspectRatio = (float) w / (float) h;
+                this.notifiedReady = false;
+                this.ptsUs = 0;
+                this.decodedFrames = 0;
+
+                String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+                try {
+                    surfaceTexture.setDefaultBufferSize(w, h);
+                    MediaCodec mc = MediaCodec.createDecoderByType(mime);
+                    MediaFormat fmt = MediaFormat.createVideoFormat(mime, w, h);
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                    }
+                    mc.configure(fmt, surface, null, 0);
+                    mc.start();
+                    this.codec = mc;
+
+                    if (csd != null && csd.length > 0) {
+                        queueBufferLocked(csd, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
+                    }
+                    Log.i(TAG_DEC, "Panel " + panelId + " MediaCodec started: " + mime + " " + w + "x" + h
+                            + " csd=" + (csd == null ? 0 : csd.length) + "B");
+                } catch (Exception e) {
+                    Log.e(TAG_DEC, "Panel " + panelId + " MediaCodec configure failed: " + e.getMessage(), e);
+                    releaseCodecLocked();
+                }
+            }
+        }
+
+        void decodeFrame(byte[] annexBData, boolean isKeyFrame) {
+            synchronized (lock) {
+                if (codec == null || annexBData == null || annexBData.length == 0) return;
+                try {
+                    drainOutputLocked();
+                    int flags = isKeyFrame ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                    queueBufferLocked(annexBData, flags);
+                    drainOutputLocked();
+                } catch (Exception e) {
+                    Log.e(TAG_DEC, "Panel " + panelId + " decode error: " + e.getMessage());
+                }
+            }
+        }
+
+        private void queueBufferLocked(byte[] data, int flags) {
+            int inIdx = codec.dequeueInputBuffer(15_000);
+            if (inIdx < 0) return;
+            ByteBuffer buf = codec.getInputBuffer(inIdx);
+            if (buf == null) return;
+            buf.clear();
+            if (data.length > buf.capacity()) {
+                Log.w(TAG_DEC, "Panel " + panelId + " frame too large: " + data.length + " > " + buf.capacity());
+                return;
+            }
+            buf.put(data);
+            ptsUs += 16_666;
+            codec.queueInputBuffer(inIdx, 0, data.length, ptsUs, flags);
+        }
+
+        private void drainOutputLocked() {
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            for (int tries = 0; tries < 8; tries++) {
+                int outIdx = codec.dequeueOutputBuffer(info, 0);
+                if (outIdx >= 0) {
+                    boolean render = info.size > 0;
+                    codec.releaseOutputBuffer(outIdx, render);
+                    if (render) {
+                        decodedFrames++;
+                        if (decodedFrames == 1 || decodedFrames % 300 == 0) {
+                            Log.i(TAG_DEC, "Panel " + panelId + " decoded frame #" + decodedFrames
+                                    + " (" + width + "x" + height + ")");
+                        }
+                    }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat outFmt = codec.getOutputFormat();
+                    Log.i(TAG_DEC, "Panel " + panelId + " output format changed: " + outFmt);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        boolean updateTexImageIfReady() {
+            if (!frameAvailable.getAndSet(false)) return false;
+            synchronized (lock) {
+                if (surfaceTexture != null) {
+                    try {
+                        surfaceTexture.updateTexImage();
+                        return true;
+                    } catch (Exception e) {
+                        Log.w(TAG_DEC, "Panel " + panelId + " updateTexImage error: " + e.getMessage());
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void releaseCodecLocked() {
+            if (codec != null) {
+                try { codec.stop(); } catch (Exception ignored) {}
+                try { codec.release(); } catch (Exception ignored) {}
+                codec = null;
+            }
+        }
+
+        private void releaseSurfaceLocked() {
+            if (surface != null) {
+                try { surface.release(); } catch (Exception ignored) {}
+                surface = null;
+            }
+            if (surfaceTexture != null) {
+                try { surfaceTexture.release(); } catch (Exception ignored) {}
+                surfaceTexture = null;
+            }
+        }
+
+        void releaseAll() {
+            synchronized (lock) {
+                releaseCodecLocked();
+                releaseSurfaceLocked();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3 De-Risking PoC: 16MP Camera2 Concurrency While OpenXR SixDof Runs
+    // -------------------------------------------------------------------------
+
+    private void runCameraConcurrencyProbe() {
+        try {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: NO_PERMISSION (grant via adb shell pm grant dev.dsworkspace.spatial android.permission.CAMERA)");
+                return;
+            }
+            CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            if (cm == null) {
+                Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: NO_CAMERA_MANAGER");
+                return;
+            }
+
+            String[] ids = cm.getCameraIdList();
+            Log.i(TAG_CAM, "Camera2 enumerated " + ids.length + " camera(s) while OpenXR SixDof is active:");
+            String targetId = null;
+            for (String id : ids) {
+                CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                Size pixelArray = cc.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+                Log.i(TAG_CAM, "  cameraId=" + id + " facing=" + facing + " pixelArray=" + pixelArray);
+                if (targetId == null) {
+                    targetId = id;
+                }
+            }
+            if (targetId == null) {
+                Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: NO_CAMERAS_FOUND");
+                return;
+            }
+
+            final String chosenId = targetId;
+            final ImageReader reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2);
+            final AtomicInteger frameCount = new AtomicInteger(0);
+            final CameraDevice[] openDevice = new CameraDevice[1];
+            final CameraCaptureSession[] openSession = new CameraCaptureSession[1];
+
+            Runnable cleanup = () -> {
+                try { if (openSession[0] != null) openSession[0].close(); } catch (Exception ignored) {}
+                try { if (openDevice[0] != null) openDevice[0].close(); } catch (Exception ignored) {}
+                try { reader.close(); } catch (Exception ignored) {}
+            };
+
+            reader.setOnImageAvailableListener(r -> {
+                Image img = null;
+                try {
+                    img = r.acquireLatestImage();
+                    if (img != null) {
+                        int n = frameCount.incrementAndGet();
+                        if (n == 1) {
+                            Log.i(TAG_CAM, "Camera2 first frame received! " + img.getWidth() + "x" + img.getHeight()
+                                    + " ts=" + img.getTimestamp());
+                        }
+                        if (n >= 5) {
+                            Log.i(TAG_CAM, "DSW_CAM_POC_RESULT: SUCCESS cameraId=" + chosenId
+                                    + " frames=" + n + " simultaneous_with_6DoF=true");
+                            cleanup.run();
+                        }
+                    }
+                } finally {
+                    if (img != null) img.close();
+                }
+            }, cameraHandler);
+
+            // Watchdog timeout (6 seconds)
+            cameraHandler.postDelayed(() -> {
+                if (frameCount.get() < 5) {
+                    Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: TIMEOUT cameraId=" + chosenId
+                            + " frames=" + frameCount.get());
+                    cleanup.run();
+                }
+            }, 6000);
+
+            Log.i(TAG_CAM, "Opening Camera2 id=" + chosenId + " concurrently with active OpenXR 6DoF...");
+            cm.openCamera(chosenId, new ProbeCameraCallback(chosenId, reader, openDevice, openSession, cleanup), cameraHandler);
+
+        } catch (CameraAccessException e) {
+            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: CAMERA_ACCESS_EXCEPTION reason=" + e.getReason()
+                    + " msg=" + e.getMessage());
+        } catch (Exception e) {
+            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: EXCEPTION " + e.getMessage(), e);
+        }
+    }
+
+    private final class ProbeCameraCallback extends CameraDevice.StateCallback {
+        private final String chosenId;
+        private final ImageReader reader;
+        private final CameraDevice[] openDevice;
+        private final CameraCaptureSession[] openSession;
+        private final Runnable cleanup;
+
+        ProbeCameraCallback(
+                String chosenId,
+                ImageReader reader,
+                CameraDevice[] openDevice,
+                CameraCaptureSession[] openSession,
+                Runnable cleanup
+        ) {
+            this.chosenId = chosenId;
+            this.reader = reader;
+            this.openDevice = openDevice;
+            this.openSession = openSession;
+            this.cleanup = cleanup;
+        }
+
+        @Override
+        public void onOpened(CameraDevice camera) {
+            openDevice[0] = camera;
+            Log.i(TAG_CAM, "Camera2 onOpened(" + chosenId + ") succeeded!");
+            try {
+                CaptureRequest.Builder req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                req.addTarget(reader.getSurface());
+                camera.createCaptureSession(
+                        Collections.singletonList(reader.getSurface()),
+                        new ProbeSessionCallback(req, openSession, cleanup),
+                        cameraHandler
+                );
+            } catch (CameraAccessException e) {
+                Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: CREATE_SESSION_FAIL " + e.getMessage());
+                cleanup.run();
+            }
+        }
+
+        @Override
+        public void onDisconnected(CameraDevice camera) {
+            Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: DISCONNECTED cameraId=" + chosenId);
+            cleanup.run();
+        }
+
+        @Override
+        public void onError(CameraDevice camera, int error) {
+            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: ERROR code=" + error + " cameraId=" + chosenId);
+            cleanup.run();
+        }
+    }
+
+    private final class ProbeSessionCallback extends CameraCaptureSession.StateCallback {
+        private final CaptureRequest.Builder req;
+        private final CameraCaptureSession[] openSession;
+        private final Runnable cleanup;
+
+        ProbeSessionCallback(
+                CaptureRequest.Builder req,
+                CameraCaptureSession[] openSession,
+                Runnable cleanup
+        ) {
+            this.req = req;
+            this.openSession = openSession;
+            this.cleanup = cleanup;
+        }
+
+        @Override
+        public void onConfigured(CameraCaptureSession session) {
+            openSession[0] = session;
+            try {
+                session.setRepeatingRequest(req.build(), null, cameraHandler);
+                Log.i(TAG_CAM, "Camera2 repeating preview started!");
+            } catch (CameraAccessException e) {
+                Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: PREVIEW_FAIL " + e.getMessage());
+                cleanup.run();
+            }
+        }
+
+        @Override
+        public void onConfigureFailed(CameraCaptureSession session) {
+            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: SESSION_CONFIGURE_FAILED");
+            cleanup.run();
+        }
+    }
+
+    private void stopCameraThread() {
+        if (cameraThread != null) {
+            cameraThread.quitSafely();
+            cameraThread = null;
+            cameraHandler = null;
+        }
+    }
+}

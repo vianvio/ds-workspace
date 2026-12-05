@@ -33,10 +33,11 @@ private enum AppLog {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let bridge = AgentBridge()
     private lazy var captureEngine = InputCaptureEngine(bridge: bridge)
+    private let spatialController = SpatialWorkspaceController()
     private let hud = HUDOverlay()
     private let chinesePanel = ChineseInputPanel()
 
@@ -45,12 +46,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Dynamic menu items
     private let statusMenuItem = NSMenuItem(title: "状态：正在初始化…", action: nil, keyEquivalent: "")
+    private let spatialStatusMenuItem = NSMenuItem(title: "6DoF 空间：未连接", action: nil, keyEquivalent: "")
     private let hotkeyMenuItem = NSMenuItem(title: "热键监听：正在检测权限…", action: nil, keyEquivalent: "")
     private let focusMenuItem = NSMenuItem(title: "当前焦点：Mac（双击右 Option 切换）", action: nil, keyEquivalent: "")
     private let axMenuItem = NSMenuItem(title: "⚠️ 授予辅助功能权限（启用双击右 Option）", action: #selector(requestAccessibility), keyEquivalent: "")
     private let toggleMenuItem = NSMenuItem(title: "切入眼镜控制（双击右 Option）", action: #selector(onToggleCapture), keyEquivalent: "")
     private let chineseMenuItem = NSMenuItem(title: "中文输入条（眼镜模式按 Cmd+I / Ctrl+Space）", action: #selector(onToggleChineseInput), keyEquivalent: "i")
     private let reconnectMenuItem = NSMenuItem(title: "连接 / 重连眼镜无线 UHID 桥", action: #selector(onReconnect), keyEquivalent: "r")
+    private let spatialLaunchMenuItem = NSMenuItem(title: "🧊 启动并连接 6DoF 多屏空间", action: #selector(onLaunchSpatial), keyEquivalent: "6")
+    private let spatialHubMenu = NSMenu()
+    private let spatialGazeFollowItem = NSMenuItem(title: "视线自动跟随选中面板", action: #selector(onToggleGazeFollow), keyEquivalent: "")
     private let cmdCtrlMenuItem = NSMenuItem(title: "Cmd 映射为 Android Ctrl（顺手复制粘贴）", action: #selector(onToggleCmdCtrl), keyEquivalent: "")
     private let naturalScrollMenuItem = NSMenuItem(title: "自然滚动（Natural Scroll）", action: #selector(onToggleNaturalScroll), keyEquivalent: "")
     private let soundMenuItem = NSMenuItem(title: "切换提示音", action: #selector(onToggleSound), keyEquivalent: "")
@@ -71,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         axPollTimer?.invalidate()
+        spatialController.shutdown()
         captureEngine.stop()
         bridge.disconnectAndCleanup(stopRemoteAgent: true)
     }
@@ -83,9 +89,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         statusMenuItem.isEnabled = false
+        spatialStatusMenuItem.isEnabled = false
         hotkeyMenuItem.isEnabled = false
         focusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+        menu.addItem(spatialStatusMenuItem)
         menu.addItem(hotkeyMenuItem)
         menu.addItem(focusMenuItem)
         menu.addItem(NSMenuItem.separator())
@@ -101,6 +109,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         reconnectMenuItem.target = self
         menu.addItem(reconnectMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Phase 2: Pure Native OpenXR 6DoF Multi-Screen Spatial Hub (Mac Virtual Displays + RustDesk Windows)
+        spatialLaunchMenuItem.target = self
+        menu.addItem(spatialLaunchMenuItem)
+
+        spatialHubMenu.delegate = self
+        rebuildSpatialHubMenu(windows: [])
+        let spatialHubParent = NSMenuItem(title: "🖥️ 6DoF 多屏空间工作台（虚拟屏 / RustDesk）", action: nil, keyEquivalent: "")
+        spatialHubParent.submenu = spatialHubMenu
+        menu.addItem(spatialHubParent)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -313,6 +333,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 duration: 1.8
             )
             self.bridge.connectAsync()
+        }
+
+        captureEngine.onSpatialHotkey = { [weak self] action in
+            guard let self, self.spatialController.client.isConnected else { return false }
+            DispatchQueue.main.async {
+                switch action {
+                case .recenter:
+                    self.spatialController.recenterWorkspace()
+                case .focusGazedPanel:
+                    self.spatialController.focusMacInputOnCurrentPanel()
+                case .pushFarther:
+                    self.spatialController.adjustActivePanel(dz: +0.22)
+                    self.hud.show(title: "🧊 面板推远", subtitle: "+0.22m", accent: .systemCyan, duration: 0.7)
+                case .pullCloser:
+                    self.spatialController.adjustActivePanel(dz: -0.22)
+                    self.hud.show(title: "🧊 面板拉近", subtitle: "-0.22m", accent: .systemCyan, duration: 0.7)
+                case .scaleUp:
+                    self.spatialController.adjustActivePanel(scale: 1.12)
+                    self.hud.show(title: "🧊 面板放大", subtitle: "1.12x", accent: .systemCyan, duration: 0.7)
+                case .scaleDown:
+                    self.spatialController.adjustActivePanel(scale: 0.89)
+                    self.hud.show(title: "🧊 面板缩小", subtitle: "0.89x", accent: .systemCyan, duration: 0.7)
+                case .moveLeft:
+                    self.spatialController.adjustActivePanel(dx: -0.18)
+                case .moveRight:
+                    self.spatialController.adjustActivePanel(dx: +0.18)
+                case .moveUp:
+                    self.spatialController.adjustActivePanel(dy: +0.12)
+                case .moveDown:
+                    self.spatialController.adjustActivePanel(dy: -0.12)
+                }
+            }
+            return true
+        }
+
+        spatialController.onStateChanged = { [weak self] st in
+            guard let self else { return }
+            switch st {
+            case .disconnected(let reason):
+                self.spatialStatusMenuItem.title = "6DoF 空间：未连接（\(reason)）"
+                self.spatialLaunchMenuItem.title = "🧊 启动并连接 6DoF 多屏空间"
+            case .connecting(let msg):
+                self.spatialStatusMenuItem.title = "6DoF 空间：\(msg)"
+            case .connected(let endpoint):
+                self.spatialStatusMenuItem.title = "6DoF 空间：✅ 已连接（\(endpoint)）"
+                self.spatialLaunchMenuItem.title = "🧊 断开 6DoF 多屏空间"
+                self.hud.show(
+                    title: "🧊 6DoF 多屏空间已连通",
+                    subtitle: "⌃⌥⌘R 回正 · ⌃⌥⌘F 视线跳焦 · ⌃⌥⌘[/] 调纵深 · ⌃⌥⌘-/= 缩放",
+                    accent: .systemCyan,
+                    duration: 2.6
+                )
+            }
+            self.rebuildSpatialHubMenu(windows: [])
+        }
+
+        spatialController.onTelemetryChanged = { [weak self] pong in
+            guard let self else { return }
+            let hoverLabel = (pong.hoveredPanel >= 0 && pong.hoveredPanel < 4)
+                ? "注视面板 #\(pong.hoveredPanel)"
+                : "空间自由视野"
+            self.spatialStatusMenuItem.title = String(
+                format: "6DoF 空间：✅ %@ · (%.2f, %.2f, %.2f)m",
+                hoverLabel, pong.headX, pong.headY, pong.headZ
+            )
+        }
+
+        spatialController.onPanelsUpdated = { [weak self] in
+            self?.rebuildSpatialHubMenu(windows: [])
+        }
+
+        spatialController.onToast = { [weak self] msg in
+            self?.hud.show(title: "🧊 6DoF 空间", subtitle: msg, accent: .systemCyan, duration: 1.8)
         }
     }
 
@@ -540,5 +633,187 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onQuit() {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - 6DoF Spatial Workspace Hub Menu & Actions
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === spatialHubMenu else { return }
+        rebuildSpatialHubMenu(windows: [])
+        spatialController.fetchShareableWindows { [weak self] items in
+            self?.rebuildSpatialHubMenu(windows: items)
+        }
+    }
+
+    private func rebuildSpatialHubMenu(windows: [SpatialWorkspaceController.ShareableWindowItem]) {
+        spatialHubMenu.removeAllItems()
+
+        let recenterItem = NSMenuItem(title: "🎯 回正全部 6DoF 空间屏幕 (⌃⌥⌘R)", action: #selector(onSpatialRecenter), keyEquivalent: "")
+        recenterItem.target = self
+        spatialHubMenu.addItem(recenterItem)
+
+        let focusItem = NSMenuItem(title: "⚡ Mac 焦点跳至当前注视屏 (⌃⌥⌘F)", action: #selector(onSpatialFocusGazed), keyEquivalent: "")
+        focusItem.target = self
+        spatialHubMenu.addItem(focusItem)
+
+        let quickDual = NSMenuItem(title: "🚀 一键开启双 Mac 虚拟扩展屏 (Panel 0 + 2)", action: #selector(onSpatialQuickDual), keyEquivalent: "")
+        quickDual.target = self
+        spatialHubMenu.addItem(quickDual)
+
+        spatialHubMenu.addItem(NSMenuItem.separator())
+
+        // Per-panel source assignment submenus (Panel 0..3)
+        for panelIdx in 0..<4 {
+            let src = spatialController.panelSources[panelIdx]
+            let isSelected = (spatialController.activePanelId == UInt8(panelIdx))
+            let title = "\(isSelected ? "● " : "○ ")\(SpatialWorkspaceController.panelNames[panelIdx])：\(src.shortLabel)"
+            let panelItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+
+            let vd1 = NSMenuItem(title: "➕ 投射 Mac 虚拟扩展屏 #1 (1920×1080)", action: #selector(onAssignVirtualDisplay(_:)), keyEquivalent: "")
+            vd1.target = self
+            vd1.representedObject = [panelIdx, 0]
+            sub.addItem(vd1)
+
+            let vd2 = NSMenuItem(title: "➕ 投射 Mac 虚拟扩展屏 #2 (1920×1080)", action: #selector(onAssignVirtualDisplay(_:)), keyEquivalent: "")
+            vd2.target = self
+            vd2.representedObject = [panelIdx, 1]
+            sub.addItem(vd2)
+
+            let mainDisp = NSMenuItem(title: "💻 投射 Mac 主屏镜像", action: #selector(onAssignMainDisplay(_:)), keyEquivalent: "")
+            mainDisp.target = self
+            mainDisp.representedObject = panelIdx
+            sub.addItem(mainDisp)
+
+            sub.addItem(NSMenuItem.separator())
+
+            if windows.isEmpty {
+                let loading = NSMenuItem(title: "（正在扫描 RustDesk / 桌面窗口…）", action: nil, keyEquivalent: "")
+                loading.isEnabled = false
+                sub.addItem(loading)
+            } else {
+                for win in windows.prefix(18) {
+                    let badge = win.isRemoteDesktop ? "🖥️ [远程桌面] " : "🪟 "
+                    let rawLabel = win.title.isEmpty ? win.appName : "\(win.appName) — \(win.title)"
+                    let short = rawLabel.count > 44 ? String(rawLabel.prefix(44)) + "…" : rawLabel
+                    let wItem = NSMenuItem(title: badge + short, action: #selector(onAssignWindow(_:)), keyEquivalent: "")
+                    wItem.target = self
+                    wItem.representedObject = [panelIdx, Int(win.windowID)]
+                    sub.addItem(wItem)
+                }
+            }
+
+            sub.addItem(NSMenuItem.separator())
+            let selItem = NSMenuItem(title: "选中此面板用于位置/缩放调节", action: #selector(onSelectSpatialPanel(_:)), keyEquivalent: "")
+            selItem.target = self
+            selItem.representedObject = panelIdx
+            sub.addItem(selItem)
+
+            let clearItem = NSMenuItem(title: "停止串流并恢复 6DoF 待机框", action: #selector(onClearSpatialPanel(_:)), keyEquivalent: "")
+            clearItem.target = self
+            clearItem.representedObject = panelIdx
+            sub.addItem(clearItem)
+
+            panelItem.submenu = sub
+            spatialHubMenu.addItem(panelItem)
+        }
+
+        spatialHubMenu.addItem(NSMenuItem.separator())
+
+        // Spatial placement / Z-depth / continuous scaling controls
+        let adjustMenu = NSMenu()
+        let adjustActions: [(String, Selector)] = [
+            ("推远 Z 纵深 +0.25m (⌃⌥⌘[)", #selector(onSpatialPushFarther)),
+            ("拉近 Z 纵深 -0.25m (⌃⌥⌘])", #selector(onSpatialPullCloser)),
+            ("无级放大 1.15x (⌃⌥⌘=)", #selector(onSpatialScaleUp)),
+            ("无级缩小 0.87x (⌃⌥⌘-)", #selector(onSpatialScaleDown)),
+            ("向左移动 (⌃⌥⌘←)", #selector(onSpatialMoveLeft)),
+            ("向右移动 (⌃⌥⌘→)", #selector(onSpatialMoveRight)),
+            ("向上移动 (⌃⌥⌘↑)", #selector(onSpatialMoveUp)),
+            ("向下移动 (⌃⌥⌘↓)", #selector(onSpatialMoveDown)),
+        ]
+        for (label, sel) in adjustActions {
+            let item = NSMenuItem(title: label, action: sel, keyEquivalent: "")
+            item.target = self
+            adjustMenu.addItem(item)
+        }
+        let adjustParent = NSMenuItem(title: "📐 调节当前面板位置 / Z 纵深 / 缩放", action: nil, keyEquivalent: "")
+        adjustParent.submenu = adjustMenu
+        spatialHubMenu.addItem(adjustParent)
+
+        spatialGazeFollowItem.target = self
+        spatialGazeFollowItem.state = spatialController.gazeFollowSelection ? .on : .off
+        spatialHubMenu.addItem(spatialGazeFollowItem)
+
+        let removeVD = NSMenuItem(title: "移除所有 Mac 虚拟扩展屏", action: #selector(onDestroyVirtualDisplays), keyEquivalent: "")
+        removeVD.target = self
+        spatialHubMenu.addItem(removeVD)
+    }
+
+    @objc private func onLaunchSpatial() {
+        if spatialController.client.isConnected {
+            spatialController.disconnect()
+        } else {
+            spatialController.launchAndConnect(
+                adbSerial: bridge.currentSerial,
+                glassesHost: bridge.currentGlassesHost
+            )
+        }
+    }
+
+    @objc private func onSpatialRecenter() {
+        spatialController.recenterWorkspace()
+    }
+
+    @objc private func onSpatialFocusGazed() {
+        spatialController.focusMacInputOnCurrentPanel()
+    }
+
+    @objc private func onSpatialQuickDual() {
+        spatialController.assignVirtualDisplay(to: 0, virtualSlot: 0)
+        spatialController.assignVirtualDisplay(to: 2, virtualSlot: 1)
+    }
+
+    @objc private func onAssignVirtualDisplay(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [Int], pair.count == 2 else { return }
+        spatialController.assignVirtualDisplay(to: UInt8(pair[0]), virtualSlot: pair[1])
+    }
+
+    @objc private func onAssignMainDisplay(_ sender: NSMenuItem) {
+        guard let pid = sender.representedObject as? Int else { return }
+        spatialController.assignMainDisplay(to: UInt8(pid))
+    }
+
+    @objc private func onAssignWindow(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [Int], pair.count == 2 else { return }
+        spatialController.assignWindow(to: UInt8(pair[0]), windowID: CGWindowID(pair[1]))
+    }
+
+    @objc private func onSelectSpatialPanel(_ sender: NSMenuItem) {
+        guard let pid = sender.representedObject as? Int else { return }
+        spatialController.selectPanel(UInt8(pid))
+    }
+
+    @objc private func onClearSpatialPanel(_ sender: NSMenuItem) {
+        guard let pid = sender.representedObject as? Int else { return }
+        spatialController.clearPanel(UInt8(pid))
+    }
+
+    @objc private func onSpatialPushFarther() { spatialController.adjustActivePanel(dz: +0.25) }
+    @objc private func onSpatialPullCloser()  { spatialController.adjustActivePanel(dz: -0.25) }
+    @objc private func onSpatialScaleUp()     { spatialController.adjustActivePanel(scale: 1.15) }
+    @objc private func onSpatialScaleDown()   { spatialController.adjustActivePanel(scale: 0.87) }
+    @objc private func onSpatialMoveLeft()    { spatialController.adjustActivePanel(dx: -0.20) }
+    @objc private func onSpatialMoveRight()   { spatialController.adjustActivePanel(dx: +0.20) }
+    @objc private func onSpatialMoveUp()      { spatialController.adjustActivePanel(dy: +0.14) }
+    @objc private func onSpatialMoveDown()    { spatialController.adjustActivePanel(dy: -0.14) }
+
+    @objc private func onToggleGazeFollow() {
+        spatialController.gazeFollowSelection.toggle()
+        spatialGazeFollowItem.state = spatialController.gazeFollowSelection ? .on : .off
+    }
+
+    @objc private func onDestroyVirtualDisplays() {
+        spatialController.destroyAllVirtualDisplays()
     }
 }

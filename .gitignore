@@ -28,8 +28,9 @@ mac-app/build/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
 
-# Android / Unity (Phase 2+ glasses-workspace)
+# Android / Spatial Engine (Phase 2+ glasses-spatial)
 glasses-agent/build/
+glasses-spatial/build/
 glasses-workspace/Library/
 glasses-workspace/Temp/
 glasses-workspace/Obj/

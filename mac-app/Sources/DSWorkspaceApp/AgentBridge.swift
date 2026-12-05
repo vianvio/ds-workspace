@@ -65,6 +65,18 @@ final class AgentBridge {
         return activeSerial
     }
 
+    var currentGlassesHost: String? {
+        lock.lock()
+        let serial = activeSerial
+        lock.unlock()
+        guard let serial else { return nil }
+        if serial.contains(":") {
+            let ip = String(serial.split(separator: ":").first ?? "")
+            if ip.split(separator: ".").count == 4 { return ip }
+        }
+        return nil
+    }
+
     var currentState: ConnectionState {
         lock.lock()
         defer { lock.unlock() }

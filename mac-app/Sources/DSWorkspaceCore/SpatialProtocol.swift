@@ -1,0 +1,220 @@
+import Foundation
+
+/// Binary protocol matching `glasses-spatial/src/cpp/spatial_protocol.h` (TCP port 27300).
+public enum SpatialProtocol {
+    public static let magic: UInt16 = 0x5344 // 'D', 'S'
+    public static let defaultPort: UInt16 = 27300
+    public static let headerSize: Int = 16
+
+    public enum MsgType: UInt8 {
+        case ping           = 0x01
+        case pong           = 0x02
+        case panelRecenter  = 0x10
+        case panelTransform = 0x11
+        case panelState     = 0x12
+        case panelPointer   = 0x13
+        case videoConfig    = 0x20
+        case videoFrame     = 0x21
+    }
+
+    public struct PongTelemetry: Equatable {
+        public let seq: UInt32
+        public let hoveredPanel: Int32
+        public let headX: Float
+        public let headY: Float
+        public let headZ: Float
+        public let yawRad: Float
+        public let pitchRad: Float
+    }
+
+    public static func pack(
+        type: MsgType,
+        panelId: UInt8 = 0,
+        flags: UInt32 = 0,
+        seq: UInt32 = 0,
+        payload: Data = Data()
+    ) -> Data {
+        var out = Data(capacity: headerSize + payload.count)
+        appendLE(&out, magic)
+        out.append(type.rawValue)
+        out.append(panelId)
+        appendLE(&out, flags)
+        appendLE(&out, UInt32(payload.count))
+        appendLE(&out, seq)
+        if !payload.isEmpty {
+            out.append(payload)
+        }
+        return out
+    }
+
+    public static func pingPacket(seq: UInt32) -> Data {
+        pack(type: .ping, seq: seq)
+    }
+
+    public static func recenterPacket(seq: UInt32) -> Data {
+        pack(type: .panelRecenter, seq: seq)
+    }
+
+    public static func transformPacket(
+        panelId: UInt8,
+        dxRight: Float = 0,
+        dyUp: Float = 0,
+        dzDepth: Float = 0,
+        scaleFactor: Float = 1.0,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 16)
+        appendLE(&payload, dxRight.bitPattern)
+        appendLE(&payload, dyUp.bitPattern)
+        appendLE(&payload, dzDepth.bitPattern)
+        appendLE(&payload, scaleFactor.bitPattern)
+        return pack(type: .panelTransform, panelId: panelId, seq: seq, payload: payload)
+    }
+
+    public static func panelStatePacket(
+        panelId: UInt8,
+        visible: Bool,
+        selected: Bool,
+        clearVideo: Bool = false,
+        aspectRatio: Float = 16.0 / 9.0,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 8)
+        payload.append(visible ? 1 : 0)
+        payload.append(selected ? 1 : 0)
+        payload.append(0)
+        payload.append(0)
+        appendLE(&payload, aspectRatio.bitPattern)
+        return pack(
+            type: .panelState,
+            panelId: panelId,
+            flags: clearVideo ? 1 : 0,
+            seq: seq,
+            payload: payload
+        )
+    }
+
+    public static func pointerPacket(panelId: UInt8, u: Float, v: Float, seq: UInt32 = 0) -> Data {
+        var payload = Data(capacity: 8)
+        appendLE(&payload, u.bitPattern)
+        appendLE(&payload, v.bitPattern)
+        return pack(type: .panelPointer, panelId: panelId, seq: seq, payload: payload)
+    }
+
+    public static func videoConfigPacket(
+        panelId: UInt8,
+        isHevc: Bool,
+        width: UInt16,
+        height: UInt16,
+        csdAnnexB: Data,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 4 + csdAnnexB.count)
+        appendLE(&payload, width)
+        appendLE(&payload, height)
+        payload.append(csdAnnexB)
+        return pack(
+            type: .videoConfig,
+            panelId: panelId,
+            flags: isHevc ? 1 : 0,
+            seq: seq,
+            payload: payload
+        )
+    }
+
+    public static func videoFramePacket(
+        panelId: UInt8,
+        isKeyFrame: Bool,
+        annexBData: Data,
+        seq: UInt32 = 0
+    ) -> Data {
+        pack(
+            type: .videoFrame,
+            panelId: panelId,
+            flags: isKeyFrame ? 1 : 0,
+            seq: seq,
+            payload: annexBData
+        )
+    }
+
+    public static func parsePong(header: Data, payload: Data) -> PongTelemetry? {
+        guard header.count >= headerSize, payload.count >= 24 else { return nil }
+        let m = readUInt16LE(header, offset: 0)
+        guard m == magic, header[2] == MsgType.pong.rawValue else { return nil }
+        let seq = readUInt32LE(header, offset: 12)
+        let hovered = Int32(bitPattern: readUInt32LE(payload, offset: 0))
+        let hx = Float(bitPattern: readUInt32LE(payload, offset: 4))
+        let hy = Float(bitPattern: readUInt32LE(payload, offset: 8))
+        let hz = Float(bitPattern: readUInt32LE(payload, offset: 12))
+        let yaw = Float(bitPattern: readUInt32LE(payload, offset: 16))
+        let pitch = Float(bitPattern: readUInt32LE(payload, offset: 20))
+        return PongTelemetry(
+            seq: seq,
+            hoveredPanel: hovered,
+            headX: hx,
+            headY: hy,
+            headZ: hz,
+            yawRad: yaw,
+            pitchRad: pitch
+        )
+    }
+
+    /// Converts VideoToolbox AVCC/HVCC length-prefixed NALUs into standard Annex-B start-code stream.
+    public static func avccToAnnexB(_ avcc: Data, nalLengthFieldSize: Int = 4, prefixParameterSets: [Data] = []) -> Data {
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        var out = Data(capacity: avcc.count + prefixParameterSets.count * 32 + 32)
+        for ps in prefixParameterSets where !ps.isEmpty {
+            out.append(contentsOf: startCode)
+            out.append(ps)
+        }
+        guard nalLengthFieldSize == 4 || nalLengthFieldSize == 2 || nalLengthFieldSize == 1 else {
+            return out
+        }
+
+        let bytes = [UInt8](avcc)
+        var offset = 0
+        while offset + nalLengthFieldSize <= bytes.count {
+            var nalLen = 0
+            for i in 0..<nalLengthFieldSize {
+                nalLen = (nalLen << 8) | Int(bytes[offset + i])
+            }
+            offset += nalLengthFieldSize
+            guard nalLen > 0, offset + nalLen <= bytes.count else { break }
+            out.append(contentsOf: startCode)
+            out.append(contentsOf: bytes[offset..<(offset + nalLen)])
+            offset += nalLen
+        }
+        return out
+    }
+
+    public static func buildAnnexBCSD(parameterSets: [Data]) -> Data {
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+        var out = Data()
+        for ps in parameterSets where !ps.isEmpty {
+            out.append(contentsOf: startCode)
+            out.append(ps)
+        }
+        return out
+    }
+
+    private static func appendLE(_ data: inout Data, _ value: UInt16) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLE(_ data: inout Data, _ value: UInt32) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+}

@@ -56,6 +56,8 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>ds-workspace 需要访问局域网以低延迟直连 INMO Future AR 眼镜。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>ds-workspace 需要屏幕录制权限以将 Mac 虚拟扩展屏和 RustDesk 远程桌面窗口低延迟串流到 6DoF 空间眼镜。</string>
 </dict>
 </plist>
 EOF

@@ -1,0 +1,72 @@
+import XCTest
+@testable import DSWorkspaceCore
+
+final class SpatialProtocolTests: XCTestCase {
+    func testTransformPacketRoundTripHeader() {
+        let pkt = SpatialProtocol.transformPacket(
+            panelId: 2,
+            dxRight: 0.25,
+            dyUp: -0.10,
+            dzDepth: -0.30,
+            scaleFactor: 1.2,
+            seq: 77
+        )
+        XCTAssertEqual(pkt.count, 16 + 16)
+        XCTAssertEqual(pkt[0], 0x44)
+        XCTAssertEqual(pkt[1], 0x53)
+        XCTAssertEqual(pkt[2], SpatialProtocol.MsgType.panelTransform.rawValue)
+        XCTAssertEqual(pkt[3], 2)
+        // payloadLen = 16
+        XCTAssertEqual(pkt[8], 16)
+        // seq = 77
+        XCTAssertEqual(pkt[12], 77)
+    }
+
+    func testParsePongTelemetry() {
+        var hdr = Data(repeating: 0, count: 16)
+        hdr[0] = 0x44; hdr[1] = 0x53
+        hdr[2] = SpatialProtocol.MsgType.pong.rawValue
+        hdr[8] = 24
+        hdr[12] = 9
+
+        var pay = Data()
+        func putU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { pay.append(contentsOf: $0) }
+        }
+        putU32(UInt32(bitPattern: Int32(1)))
+        putU32(Float(0.12).bitPattern)
+        putU32(Float(-0.05).bitPattern)
+        putU32(Float(0.34).bitPattern)
+        putU32(Float(0.5).bitPattern)
+        putU32(Float(-0.2).bitPattern)
+
+        let pong = SpatialProtocol.parsePong(header: hdr, payload: pay)
+        XCTAssertNotNil(pong)
+        XCTAssertEqual(pong?.seq, 9)
+        XCTAssertEqual(pong?.hoveredPanel, 1)
+        XCTAssertEqual(pong?.headX ?? 0, 0.12, accuracy: 1e-5)
+        XCTAssertEqual(pong?.headY ?? 0, -0.05, accuracy: 1e-5)
+        XCTAssertEqual(pong?.headZ ?? 0, 0.34, accuracy: 1e-5)
+        XCTAssertEqual(pong?.yawRad ?? 0, 0.5, accuracy: 1e-5)
+        XCTAssertEqual(pong?.pitchRad ?? 0, -0.2, accuracy: 1e-5)
+    }
+
+    func testAvccToAnnexBWithParameterSets() {
+        let sps = Data([0x67, 0x42, 0xE0, 0x1E])
+        let pps = Data([0x68, 0xCE, 0x3C, 0x80])
+        // Two AVCC NALUs: len=3 [0x65, 0x88, 0x84], len=2 [0x41, 0x9A]
+        let avcc = Data([
+            0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x84,
+            0x00, 0x00, 0x00, 0x02, 0x41, 0x9A
+        ])
+        let annexB = SpatialProtocol.avccToAnnexB(avcc, nalLengthFieldSize: 4, prefixParameterSets: [sps, pps])
+        let expected = Data([
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A
+        ])
+        XCTAssertEqual(annexB, expected)
+    }
+}

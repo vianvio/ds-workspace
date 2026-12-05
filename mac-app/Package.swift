@@ -15,10 +15,25 @@ let package = Package(
             name: "DSWorkspaceCore",
             path: "Sources/DSWorkspaceCore"
         ),
+        .target(
+            name: "DSWorkspaceVirtualDisplay",
+            path: "Sources/DSWorkspaceVirtualDisplay",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation"),
+            ]
+        ),
         .executableTarget(
             name: "DSWorkspaceApp",
-            dependencies: ["DSWorkspaceCore"],
-            path: "Sources/DSWorkspaceApp"
+            dependencies: ["DSWorkspaceCore", "DSWorkspaceVirtualDisplay"],
+            path: "Sources/DSWorkspaceApp",
+            linkerSettings: [
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+            ]
         ),
         .testTarget(
             name: "DSWorkspaceCoreTests",

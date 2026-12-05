@@ -16,16 +16,17 @@
 - **Phase 1 · v0.2–v0.4（已完成）**：原生 macOS 菜单栏 App (`DSWorkspace.app`) + 无窗口「通用控制」键鼠/中文输入桥
   - 50KB 零依赖 ARM64 静态守护进程 `glasses-agent` + 5KB 常驻 Binder 桥 `dsw-bridge.jar`：运行于眼镜 ADB shell（免 Root），通过 `/dev/uhid` 注册物理键鼠与 Consumer 导航键，并支持 **Wi-Fi 局域网直连（UDP+TCP，64-bit 随机会话 token 鉴权，WMM QoS）** 与 ADB 隧道自动回退
   - 原生 Swift 菜单栏 App：全局 `CGEventTap` 监听 **双击右 `Option`**，一键无窗口切入 INMO Future 控制（紧急键 `Ctrl + Esc`）；支持 **`Cmd + I` / `Ctrl + Space` Mac 原生中文输入法直通眼镜（0.28ms Binder）**、**`Cmd + V` 跨端中文剪贴板粘贴**、以及 Apple Development 本地证书自动稳定签名
-- **Phase 2（进行中）**：纯原生 **OpenXR `SixDof` + OpenGL ES 3** 6DoF 空间多屏工作站（Mac 虚拟扩展屏 + 多台 RustDesk 远程桌面）
-  - 零 Unity 依赖、纯 CLI 编译的原生 Android OpenXR + GLES3 客户端（`glasses-spatial/`），直接对接 INMO Future 标准 Khronos OpenXR 运行时（`SixDof` 视觉 VIO），根治原生桌面纯 IMU 漂移
-  - 零拷贝 `MediaCodec → SurfaceTexture → GL_TEXTURE_EXTERNAL_OES` 同时硬解多路 1080P/2K 流
-  - Mac 端 `CGVirtualDisplay` + `ScreenCaptureKit` + `VideoToolbox`（支持同时推流多块 Mac 虚拟扩展屏与单个 RustDesk 远程桌面窗口）
-  - 每块屏幕独立 6DoF 空间悬停、自由摆放、自由缩放、自由拉近/拉远（Z-Depth）与原生光标/滚轮路由
-- **Phase 3**：第一视角摄像头手势交互（基于 16MP 居中超广角摄像头 + OpenXR 并发取帧验证）
+- **Phase 2（已完成实机验证）**：纯原生 **OpenXR `SixDof` + OpenGL ES 3** 6DoF 空间多屏工作站（Mac 虚拟扩展屏 + 多台 RustDesk 远程桌面）
+  - 零 Unity 依赖、仅 3.0 MB 的纯 C++20/JNI 原生 Android OpenXR + GLES3 客户端（`glasses-spatial/`），直接对接 INMO Future 标准 Khronos OpenXR 运行时（`InmoXRRuntime v1.1.58` + `XR_INMO_tracking_control` `SixDof=0` 硬件视觉 VIO，每眼原生 `960×1080` 高清渲染），彻底解决原生桌面纯 IMU 漂移
+  - 零拷贝 `MediaCodec (KEY_LOW_LATENCY=1) → SurfaceTexture → GL_TEXTURE_EXTERNAL_OES` 硬件解码（SM6450P 实测首帧 3ms 硬解出图）
+  - Mac 端原生 `CGVirtualDisplay` 无头虚拟扩展屏 + `ScreenCaptureKit`（同时支持 Mac 虚拟屏与单个 **RustDesk** 远程桌面窗口捕获）+ Apple Silicon `VideoToolbox` 60FPS H.264 硬件编码，局域网直连 TCP `27300` 推流
+  - 每块屏幕独立 6DoF 空间悬停、自由 3D 摆放、连续无级缩放、Z 轴纵深自由拉近/推远、以及视线跳焦（Mac 原生键鼠 / 中文输入法 / 120Hz 双指触控板滚动直达）
+- **Phase 3（硬件可行性 PoC 已通过）**：第一视角 16MP 摄像头手势交互
+  - 实机并发验证通过：在 OpenXR `SixDof` 全速运行期间，Camera2 成功打开 16MP 居中摄像头（`cameraId=0`, `4656×3496`）并持续并发出帧（`simultaneous_with_6DoF=true`），零抢占冲突！
 
 ---
 
-## 快速开始（Phase 1 · v0.2）
+## 快速开始
 
 ### 前置依赖（macOS）
 
@@ -34,18 +35,23 @@ brew install --cask android-platform-tools
 brew install scrcpy zig
 ```
 
-### 安装与启动
+### 安装、构建与启动
 
 ```bash
-make install      # 安装全局命令 `dsw`
-make build-app    # 交叉编译 37KB glasses-agent 并打包 DSWorkspace.app
-dsw app           # 启动 macOS 菜单栏无窗口控镜 App（双击右 Option 切换焦点）
+make install          # 安装全局命令 `dsw`
+make build-app        # 交叉编译 glasses-agent 并打包签名 DSWorkspace.app
+make install-spatial  # 编译、安装并启动 3MB 纯原生 OpenXR 6DoF 眼镜客户端 (glasses-spatial)
+dsw app               # 启动 macOS 菜单栏 App（双击右 Option + 6DoF 多屏空间工作台）
 ```
 
-> 首次使用 `DSWorkspace.app` 时，macOS 会提示授予 **「辅助功能」权限**（用于全局捕获双击右 `Option` 与键鼠转发）。授权完成后无需重启，菜单栏即刻生效：
-> - **双击右 `Option`**：在 **Mac ↔ INMO Future** 之间无窗口无缝切换键鼠焦点；
-> - **`Ctrl + Esc`**：任意时刻强制切回 Mac（紧急逃生键）；
-> - **需要同时在 Mac 上看画面**：点菜单栏「打开 1080P 主屏实时镜像窗口」或执行 `dsw mirror --no-control`，边看画面边双击右 `Option` 控镜。
+> 首次使用 `DSWorkspace.app` 时，macOS 会提示授予 **「辅助功能」**（双击右 Option 与全局热键）及 **「屏幕录制」**（投射 Mac 虚拟扩展屏 / RustDesk 窗口）。
+> - **双击右 `Option`**：在 **Mac ↔ INMO Future** 之间无窗口无缝切换键鼠焦点（`Ctrl + Esc` 紧急逃生）；
+> - **6DoF 空间工作台全局快捷键**（连接 `glasses-spatial` 后随时生效）：
+>   - `⌃⌥⌘ R`：回正全部 6DoF 空间屏幕到当前视野正前方
+>   - `⌃⌥⌘ F`：视线跳焦（Mac 光标/焦点直接跳到你当前注视的虚拟屏或 RustDesk 窗口）
+>   - `⌃⌥⌘ [` / `]`：当前注视面板 **Z 轴推远 / 拉近**（`0.65m ~ 4.5m`）
+>   - `⌃⌥⌘ -` / `=`：当前注视面板 **连续无级缩小 / 放大**
+>   - `⌃⌥⌘ ←/→/↑/↓`：当前注视面板 **3D 自由摆放移动**
 
 ### 常用命令
 

@@ -25,10 +25,24 @@ final class InputCaptureEngine {
         case tapCreationFailed(listenEventAccess: Bool)
     }
 
+    enum SpatialHotkeyAction {
+        case recenter
+        case focusGazedPanel
+        case pushFarther
+        case pullCloser
+        case scaleUp
+        case scaleDown
+        case moveLeft
+        case moveRight
+        case moveUp
+        case moveDown
+    }
+
     var onCaptureChanged: ((Bool) -> Void)?
     var onToggleRequestedWhileDisconnected: (() -> Void)?
     var onChineseInputModeChanged: ((Bool) -> Void)?
     var onQuickStatus: ((String, String?) -> Void)?
+    var onSpatialHotkey: ((SpatialHotkeyAction) -> Bool)?
 
     var mouseSensitivity: Double = 1.0
     var naturalScroll: Bool = true
@@ -272,6 +286,32 @@ final class InputCaptureEngine {
             detector.notifyOtherInput()
         default:
             break
+        }
+
+        // Global 6DoF Spatial Hotkeys (Ctrl + Option + Cmd + key) work in any mode
+        if type == .keyDown, let handler = onSpatialHotkey {
+            let flags = event.flags
+            let spatialMods: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
+            if flags.contains(spatialMods) {
+                let kc = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+                let action: SpatialHotkeyAction?
+                switch kc {
+                case 15:  action = .recenter        // R
+                case 3:   action = .focusGazedPanel // F
+                case 33:  action = .pushFarther     // [
+                case 30:  action = .pullCloser      // ]
+                case 24:  action = .scaleUp         // =
+                case 27:  action = .scaleDown       // -
+                case 123: action = .moveLeft        // Left Arrow
+                case 124: action = .moveRight       // Right Arrow
+                case 126: action = .moveUp          // Up Arrow
+                case 125: action = .moveDown        // Down Arrow
+                default:  action = nil
+                }
+                if let action, handler(action) {
+                    return nil
+                }
+            }
         }
 
         // 2. If focused on Mac, pass everything straight through untouched
