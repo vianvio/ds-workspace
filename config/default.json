@@ -1,0 +1,14 @@
+{
+  "wifi_port": 5555,
+  "prefer_transport": "wifi",
+  "hotkey": "double_right_option",
+  "scrcpy": {
+    "mirror_fps": 60,
+    "mirror_width": 1280,
+    "mirror_audio": false,
+    "keyboard_mode": "uhid",
+    "mouse_mode": "uhid",
+    "window_mouse_mode": "sdk",
+    "stay_awake": true
+  }
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Executable entrypoint for ds-workspace (`dsw`)."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+CLI_ROOT = os.path.dirname(SCRIPT_DIR)
+if CLI_ROOT not in sys.path:
+    sys.path.insert(0, CLI_ROOT)
+
+from ds_workspace.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())

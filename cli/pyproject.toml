@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ds-workspace"
+version = "0.1.0"
+description = "Cross-device R&D foundation and spatial multi-screen workspace for AR glasses (INMO Future / A311)"
+readme = "../README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+
+[project.scripts]
+dsw = "ds_workspace.cli:main"
+ds-workspace = "ds_workspace.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ds_workspace*"]

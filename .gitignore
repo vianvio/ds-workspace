@@ -1,0 +1,45 @@
+# Agent / local harness state
+.agent/
+
+# macOS
+.DS_Store
+*.swp
+*.swo
+
+# Local captures & logs
+captures/
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Swift / Xcode (Phase 1 v0.2+ mac-app)
+mac-app/.build/
+mac-app/.swiftpm/
+mac-app/build/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Android / Unity (Phase 2+ glasses-workspace)
+glasses-agent/build/
+glasses-workspace/Library/
+glasses-workspace/Temp/
+glasses-workspace/Obj/
+glasses-workspace/Build/
+glasses-workspace/Builds/
+glasses-workspace/Logs/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Local user config overrides
+config/local.json
