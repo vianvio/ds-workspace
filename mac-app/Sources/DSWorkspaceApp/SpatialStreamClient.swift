@@ -71,10 +71,10 @@ final class SpatialStreamClient {
         }
         if reconnectTimer != nil { return }
         let t = DispatchSource.makeTimerSource(queue: ctrlQueue)
-        t.schedule(deadline: .now() + .seconds(2), repeating: .milliseconds(2500))
+        t.schedule(deadline: .now() + .seconds(4), repeating: .seconds(4))
         t.setEventHandler { [weak self] in
             guard let self, self.autoReconnectEnabled, !self.isConnected else { return }
-            self.connectSync(glassesHost: self.lastHost, adbSerial: self.lastSerial)
+            self.connectSync(glassesHost: self.lastHost, adbSerial: self.lastSerial, silentIfUnavailable: true)
         }
         reconnectTimer = t
         t.resume()
@@ -82,8 +82,10 @@ final class SpatialStreamClient {
 
     private func setState(_ newState: State) {
         stateLock.lock()
+        let unchanged = (state == newState)
         state = newState
         stateLock.unlock()
+        if unchanged { return }
         DispatchQueue.main.async { [weak self] in
             self?.onStateChanged?(newState)
         }
@@ -97,27 +99,41 @@ final class SpatialStreamClient {
         return seqCounter
     }
 
-    private func connectSync(glassesHost: String?, adbSerial: String?) {
-        disconnectSync(reason: "重新连接…")
+    private func connectSync(glassesHost: String?, adbSerial: String?, silentIfUnavailable: Bool = false) {
+        if !silentIfUnavailable {
+            disconnectSync(reason: "重新连接…")
+            setState(.connecting("正在连接眼镜 6DoF 空间服务…"))
+        } else {
+            // Ensure any stale socket is closed without spamming state transitions
+            stateLock.lock()
+            let existing = sockFD
+            stateLock.unlock()
+            if existing >= 0 { return }
+        }
         stopRequested = false
-        setState(.connecting("正在连接眼镜 6DoF 空间服务…"))
 
         var fd: Int32 = -1
         var endpoint = ""
 
         // 1. Try Direct LAN TCP 27300 (with 1x brief retry for macOS Local Network privacy)
         if let host = glassesHost, !host.isEmpty {
-            fd = openTCP(host: host, port: SpatialProtocol.defaultPort, timeoutMs: 900)
-            if fd < 0 {
+            var candidate = openTCP(host: host, port: SpatialProtocol.defaultPort, timeoutMs: silentIfUnavailable ? 450 : 900)
+            if candidate < 0 && !silentIfUnavailable {
                 usleep(180_000)
-                fd = openTCP(host: host, port: SpatialProtocol.defaultPort, timeoutMs: 900)
+                candidate = openTCP(host: host, port: SpatialProtocol.defaultPort, timeoutMs: 900)
             }
-            if fd >= 0 {
-                endpoint = "Wi-Fi 直连 · \(host):\(SpatialProtocol.defaultPort)"
+            if candidate >= 0 {
+                if verifyHandshake(fd: candidate, timeoutMs: 700) {
+                    fd = candidate
+                    endpoint = "Wi-Fi 直连 · \(host):\(SpatialProtocol.defaultPort)"
+                } else {
+                    Darwin.close(candidate)
+                }
             }
         }
 
-        // 2. Automatic fallback to `adb forward tcp:27300 tcp:27300`
+        // 2. Automatic fallback to `adb forward tcp:27300 tcp:27300` ONLY when Direct LAN failed
+        //    AND verified via real PING->PONG handshake (adb forward accepts TCP even when remote port is closed!).
         if fd < 0, let serial = adbSerial, !serial.isEmpty, let adb = AgentBridge.findBinary(["adb"]) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: adb)
@@ -128,15 +144,22 @@ final class SpatialStreamClient {
             p.waitUntilExit()
             if p.terminationStatus == 0 {
                 activeSerialForForward = serial
-                fd = openTCP(host: "127.0.0.1", port: SpatialProtocol.defaultPort, timeoutMs: 1200)
-                if fd >= 0 {
-                    endpoint = "ADB 隧道 · 127.0.0.1:\(SpatialProtocol.defaultPort)"
+                let candidate = openTCP(host: "127.0.0.1", port: SpatialProtocol.defaultPort, timeoutMs: 800)
+                if candidate >= 0 {
+                    if verifyHandshake(fd: candidate, timeoutMs: 700) {
+                        fd = candidate
+                        endpoint = "ADB 隧道 · 127.0.0.1:\(SpatialProtocol.defaultPort)"
+                    } else {
+                        Darwin.close(candidate)
+                    }
                 }
             }
         }
 
         guard fd >= 0 else {
-            setState(.disconnected("未检测到 6DoF 空间应用（请先在眼镜启动 DS Workspace 6DoF）"))
+            if !silentIfUnavailable {
+                setState(.disconnected("眼镜休眠或未启动 6DoF 空间应用"))
+            }
             return
         }
 
@@ -146,6 +169,48 @@ final class SpatialStreamClient {
 
         setState(.connected(endpoint: endpoint))
         startPingAndReadLoops(fd: fd)
+    }
+
+    /// Sends one MSG_PING and verifies a genuine MSG_PONG reply before declaring `.connected`.
+    /// Prevents false-positive reconnect loops over `adb forward` while glasses are asleep.
+    private func verifyHandshake(fd: Int32, timeoutMs: Int) -> Bool {
+        var rtv = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32((timeoutMs % 1000) * 1000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+        defer {
+            var zeroTv = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zeroTv, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        let ping = SpatialProtocol.pingPacket(seq: nextSeq())
+        let sentOk = ping.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n > 0 { sent += n }
+                else if errno == EINTR { continue }
+                else { return false }
+            }
+            return true
+        }
+        guard sentOk else { return false }
+
+        var hdr = [UInt8](repeating: 0, count: SpatialProtocol.headerSize)
+        guard recvExact(fd: fd, into: &hdr, count: SpatialProtocol.headerSize) else { return false }
+        let magic = UInt16(hdr[0]) | (UInt16(hdr[1]) << 8)
+        guard magic == SpatialProtocol.magic, hdr[2] == SpatialProtocol.MsgType.pong.rawValue else {
+            return false
+        }
+        let payLen = Int(UInt32(hdr[8])
+            | (UInt32(hdr[9]) << 8)
+            | (UInt32(hdr[10]) << 16)
+            | (UInt32(hdr[11]) << 24))
+        guard payLen <= 4096 else { return false }
+        if payLen > 0 {
+            var pay = [UInt8](repeating: 0, count: payLen)
+            guard recvExact(fd: fd, into: &pay, count: payLen) else { return false }
+        }
+        return true
     }
 
     private func disconnectSync(reason: String) {
