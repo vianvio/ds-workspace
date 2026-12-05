@@ -133,9 +133,9 @@ void main() {
     float d = roundedBoxSDF(centered, halfExt, 0.025);
     if (d > 0.0) discard;
 
-    // Android SurfaceTexture OES textures use bottom-up V (v=1 is top of video frame),
-    // while our quad vUV uses top-down V (v=0 is top edge). Flip V here for upright screens!
-    vec3 videoCol = texture(uVideoTex, vec2(vUV.x, 1.0 - vUV.y)).rgb;
+    // Verified on INMO Future optical waveguide (display is 180-deg rotated in screencap;
+    // direct vUV renders top of video at +Y top of 3D panel upright in the lenses).
+    vec3 videoCol = texture(uVideoTex, vUV).rgb;
 
     // Subtle glowing focus frame along the edge
     float hovered = uState.x;

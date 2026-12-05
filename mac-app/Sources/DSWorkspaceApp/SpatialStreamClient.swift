@@ -23,8 +23,12 @@ final class SpatialStreamClient {
     private var seqCounter: UInt32 = 1
     private var state: State = .disconnected("未连接 6DoF 空间")
     private var pingTimer: DispatchSourceTimer?
+    private var reconnectTimer: DispatchSourceTimer?
     private var readThread: Thread?
     private var stopRequested = false
+    private var autoReconnectEnabled = false
+    private var lastHost: String?
+    private var lastSerial: String?
     private var activeSerialForForward: String?
 
     // Per-panel pending video frame count so slow Wi-Fi never builds latency backlog
@@ -38,16 +42,42 @@ final class SpatialStreamClient {
         return false
     }
 
-    func connect(glassesHost: String?, adbSerial: String?) {
+    func connect(glassesHost: String?, adbSerial: String?, autoReconnect: Bool = true) {
         ctrlQueue.async { [weak self] in
-            self?.connectSync(glassesHost: glassesHost, adbSerial: adbSerial)
+            guard let self else { return }
+            self.lastHost = glassesHost
+            self.lastSerial = adbSerial
+            self.autoReconnectEnabled = autoReconnect
+            self.connectSync(glassesHost: glassesHost, adbSerial: adbSerial)
+            self.scheduleAutoReconnectIfNeeded()
         }
     }
 
     func disconnect() {
         ctrlQueue.async { [weak self] in
-            self?.disconnectSync(reason: "已断开")
+            guard let self else { return }
+            self.autoReconnectEnabled = false
+            self.reconnectTimer?.cancel()
+            self.reconnectTimer = nil
+            self.disconnectSync(reason: "已断开")
         }
+    }
+
+    private func scheduleAutoReconnectIfNeeded() {
+        guard autoReconnectEnabled else {
+            reconnectTimer?.cancel()
+            reconnectTimer = nil
+            return
+        }
+        if reconnectTimer != nil { return }
+        let t = DispatchSource.makeTimerSource(queue: ctrlQueue)
+        t.schedule(deadline: .now() + .seconds(2), repeating: .milliseconds(2500))
+        t.setEventHandler { [weak self] in
+            guard let self, self.autoReconnectEnabled, !self.isConnected else { return }
+            self.connectSync(glassesHost: self.lastHost, adbSerial: self.lastSerial)
+        }
+        reconnectTimer = t
+        t.resume()
     }
 
     private func setState(_ newState: State) {

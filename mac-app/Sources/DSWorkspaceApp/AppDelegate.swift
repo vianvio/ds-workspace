@@ -55,6 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let reconnectMenuItem = NSMenuItem(title: "连接 / 重连眼镜无线 UHID 桥", action: #selector(onReconnect), keyEquivalent: "r")
     private let spatialLaunchMenuItem = NSMenuItem(title: "🧊 启动并连接 6DoF 多屏空间", action: #selector(onLaunchSpatial), keyEquivalent: "6")
     private let spatialHubMenu = NSMenu()
+    private var rootMenu: NSMenu?
+    private var cachedShareableWindows: [SpatialWorkspaceController.ShareableWindowItem] = []
     private let spatialGazeFollowItem = NSMenuItem(title: "视线自动跟随选中面板", action: #selector(onToggleGazeFollow), keyEquivalent: "")
     private let cmdCtrlMenuItem = NSMenuItem(title: "Cmd 映射为 Android Ctrl（顺手复制粘贴）", action: #selector(onToggleCmdCtrl), keyEquivalent: "")
     private let naturalScrollMenuItem = NSMenuItem(title: "自然滚动（Natural Scroll）", action: #selector(onToggleNaturalScroll), keyEquivalent: "")
@@ -88,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusIcon()
 
         let menu = NSMenu()
+        menu.delegate = self
+        rootMenu = menu
         statusMenuItem.isEnabled = false
         spatialStatusMenuItem.isEnabled = false
         hotkeyMenuItem.isEnabled = false
@@ -224,6 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .connected(_, let detail):
                 self.statusMenuItem.title = "状态：已连接（\(detail)）"
                 AppLog.info("Bridge connected: \(detail), tapActive=\(self.captureEngine.isTapActive)")
+                // Automatically attach to glasses-spatial TCP 27300 if DS Workspace 6DoF is running
+                self.spatialController.connectOnly(
+                    adbSerial: self.bridge.currentSerial,
+                    glassesHost: self.bridge.currentGlassesHost
+                )
                 let readySubtitle = self.captureEngine.isTapActive
                     ? "双击右 Option 即可无缝切换 Mac ↔ INMO Future"
                     : "无线桥已连通，等待授予「辅助功能」权限激活双击右 Option"
@@ -336,33 +345,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         captureEngine.onSpatialHotkey = { [weak self] action in
-            guard let self, self.spatialController.client.isConnected else { return false }
+            guard let self else { return false }
+            AppLog.info("Spatial hotkey action=\(action) connected=\(self.spatialController.client.isConnected) panel=\(self.spatialController.activePanelId)")
+            guard self.spatialController.client.isConnected else {
+                DispatchQueue.main.async {
+                    self.spatialController.connectOnly(
+                        adbSerial: self.bridge.currentSerial,
+                        glassesHost: self.bridge.currentGlassesHost
+                    )
+                    self.hud.show(
+                        title: "⏳ 正在连接 6DoF 空间…",
+                        subtitle: "如眼镜端未打开，请点菜单「启动并连接 6DoF 多屏空间」",
+                        accent: .systemOrange,
+                        duration: 1.6
+                    )
+                }
+                return true
+            }
             DispatchQueue.main.async {
+                let pid = self.spatialController.activePanelId
                 switch action {
                 case .recenter:
                     self.spatialController.recenterWorkspace()
                 case .focusGazedPanel:
                     self.spatialController.focusMacInputOnCurrentPanel()
                 case .pushFarther:
-                    self.spatialController.adjustActivePanel(dz: +0.22)
-                    self.hud.show(title: "🧊 面板推远", subtitle: "+0.22m", accent: .systemCyan, duration: 0.7)
+                    self.spatialController.adjustActivePanel(dz: +0.25)
+                    self.hud.show(title: "🔭 面板 #\(pid) 推远", subtitle: "+0.25m", accent: .systemCyan, duration: 0.7)
                 case .pullCloser:
-                    self.spatialController.adjustActivePanel(dz: -0.22)
-                    self.hud.show(title: "🧊 面板拉近", subtitle: "-0.22m", accent: .systemCyan, duration: 0.7)
+                    self.spatialController.adjustActivePanel(dz: -0.25)
+                    self.hud.show(title: "🔍 面板 #\(pid) 拉近", subtitle: "-0.25m", accent: .systemCyan, duration: 0.7)
                 case .scaleUp:
-                    self.spatialController.adjustActivePanel(scale: 1.12)
-                    self.hud.show(title: "🧊 面板放大", subtitle: "1.12x", accent: .systemCyan, duration: 0.7)
+                    self.spatialController.adjustActivePanel(scale: 1.14)
+                    self.hud.show(title: "📐 面板 #\(pid) 放大", subtitle: "1.14x", accent: .systemCyan, duration: 0.7)
                 case .scaleDown:
-                    self.spatialController.adjustActivePanel(scale: 0.89)
-                    self.hud.show(title: "🧊 面板缩小", subtitle: "0.89x", accent: .systemCyan, duration: 0.7)
+                    self.spatialController.adjustActivePanel(scale: 0.88)
+                    self.hud.show(title: "📐 面板 #\(pid) 缩小", subtitle: "0.88x", accent: .systemCyan, duration: 0.7)
                 case .moveLeft:
-                    self.spatialController.adjustActivePanel(dx: -0.18)
+                    self.spatialController.adjustActivePanel(dx: -0.22)
+                    self.hud.show(title: "⬅️ 面板 #\(pid) 左移", subtitle: "-0.22m", accent: .systemCyan, duration: 0.6)
                 case .moveRight:
-                    self.spatialController.adjustActivePanel(dx: +0.18)
+                    self.spatialController.adjustActivePanel(dx: +0.22)
+                    self.hud.show(title: "➡️ 面板 #\(pid) 右移", subtitle: "+0.22m", accent: .systemCyan, duration: 0.6)
                 case .moveUp:
-                    self.spatialController.adjustActivePanel(dy: +0.12)
+                    self.spatialController.adjustActivePanel(dy: +0.16)
+                    self.hud.show(title: "⬆️ 面板 #\(pid) 上移", subtitle: "+0.16m", accent: .systemCyan, duration: 0.6)
                 case .moveDown:
-                    self.spatialController.adjustActivePanel(dy: -0.12)
+                    self.spatialController.adjustActivePanel(dy: -0.16)
+                    self.hud.show(title: "⬇️ 面板 #\(pid) 下移", subtitle: "-0.16m", accent: .systemCyan, duration: 0.6)
                 }
             }
             return true
@@ -377,13 +407,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .connecting(let msg):
                 self.spatialStatusMenuItem.title = "6DoF 空间：\(msg)"
             case .connected(let endpoint):
+                AppLog.info("Spatial 6DoF connected: \(endpoint)")
                 self.spatialStatusMenuItem.title = "6DoF 空间：✅ 已连接（\(endpoint)）"
                 self.spatialLaunchMenuItem.title = "🧊 断开 6DoF 多屏空间"
                 self.hud.show(
                     title: "🧊 6DoF 多屏空间已连通",
-                    subtitle: "⌃⌥⌘R 回正 · ⌃⌥⌘F 视线跳焦 · ⌃⌥⌘[/] 调纵深 · ⌃⌥⌘-/= 缩放",
+                    subtitle: "⌃⌥⌘R 回正 · ⌃⌥⌘F 跳焦 · ⌃⌥⌘Q/E 纵深 · ⌃⌥⌘WASD 移动",
                     accent: .systemCyan,
-                    duration: 2.6
+                    duration: 2.4
                 )
             }
             self.rebuildSpatialHubMenu(windows: [])
@@ -638,10 +669,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 6DoF Spatial Workspace Hub Menu & Actions
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === rootMenu {
+            spatialController.fetchShareableWindows { [weak self] items in
+                guard let self else { return }
+                self.cachedShareableWindows = items
+                self.rebuildSpatialHubMenu(windows: items)
+            }
+            return
+        }
         guard menu === spatialHubMenu else { return }
-        rebuildSpatialHubMenu(windows: [])
+        rebuildSpatialHubMenu(windows: cachedShareableWindows)
         spatialController.fetchShareableWindows { [weak self] items in
-            self?.rebuildSpatialHubMenu(windows: items)
+            guard let self else { return }
+            self.cachedShareableWindows = items
+            self.rebuildSpatialHubMenu(windows: items)
         }
     }
 
@@ -723,14 +764,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Spatial placement / Z-depth / continuous scaling controls
         let adjustMenu = NSMenu()
         let adjustActions: [(String, Selector)] = [
-            ("推远 Z 纵深 +0.25m (⌃⌥⌘[)", #selector(onSpatialPushFarther)),
-            ("拉近 Z 纵深 -0.25m (⌃⌥⌘])", #selector(onSpatialPullCloser)),
+            ("推远 Z 纵深 +0.25m (⌃⌥⌘[ 或 ⌃⌥⌘Q)", #selector(onSpatialPushFarther)),
+            ("拉近 Z 纵深 -0.25m (⌃⌥⌘] 或 ⌃⌥⌘E)", #selector(onSpatialPullCloser)),
             ("无级放大 1.15x (⌃⌥⌘=)", #selector(onSpatialScaleUp)),
             ("无级缩小 0.87x (⌃⌥⌘-)", #selector(onSpatialScaleDown)),
-            ("向左移动 (⌃⌥⌘←)", #selector(onSpatialMoveLeft)),
-            ("向右移动 (⌃⌥⌘→)", #selector(onSpatialMoveRight)),
-            ("向上移动 (⌃⌥⌘↑)", #selector(onSpatialMoveUp)),
-            ("向下移动 (⌃⌥⌘↓)", #selector(onSpatialMoveDown)),
+            ("向左移动 (⌃⌥⌘← 或 ⌃⌥⌘A)", #selector(onSpatialMoveLeft)),
+            ("向右移动 (⌃⌥⌘→ 或 ⌃⌥⌘D)", #selector(onSpatialMoveRight)),
+            ("向上移动 (⌃⌥⌘↑ 或 ⌃⌥⌘W)", #selector(onSpatialMoveUp)),
+            ("向下移动 (⌃⌥⌘↓ 或 ⌃⌥⌘S)", #selector(onSpatialMoveDown)),
         ]
         for (label, sel) in adjustActions {
             let item = NSMenuItem(title: label, action: sel, keyEquivalent: "")

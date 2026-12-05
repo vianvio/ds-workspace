@@ -288,7 +288,8 @@ final class InputCaptureEngine {
             break
         }
 
-        // Global 6DoF Spatial Hotkeys (Ctrl + Option + Cmd + key) work in any mode
+        // Global 6DoF Spatial Hotkeys (Ctrl + Option + Cmd + key) work in any mode.
+        // Includes WASD + Q/E aliases alongside Arrows + [/] so macOS/app shortcuts never conflict.
         if type == .keyDown, let handler = onSpatialHotkey {
             let flags = event.flags
             let spatialMods: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
@@ -296,17 +297,17 @@ final class InputCaptureEngine {
                 let kc = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                 let action: SpatialHotkeyAction?
                 switch kc {
-                case 15:  action = .recenter        // R
-                case 3:   action = .focusGazedPanel // F
-                case 33:  action = .pushFarther     // [
-                case 30:  action = .pullCloser      // ]
-                case 24:  action = .scaleUp         // =
-                case 27:  action = .scaleDown       // -
-                case 123: action = .moveLeft        // Left Arrow
-                case 124: action = .moveRight       // Right Arrow
-                case 126: action = .moveUp          // Up Arrow
-                case 125: action = .moveDown        // Down Arrow
-                default:  action = nil
+                case 15:      action = .recenter        // R
+                case 3:       action = .focusGazedPanel // F
+                case 33, 12:  action = .pushFarther     // [ or Q
+                case 30, 14:  action = .pullCloser      // ] or E
+                case 24:      action = .scaleUp         // =
+                case 27:      action = .scaleDown       // -
+                case 123, 0:  action = .moveLeft        // Left Arrow or A
+                case 124, 2:  action = .moveRight       // Right Arrow or D
+                case 126, 13: action = .moveUp          // Up Arrow or W
+                case 125, 1:  action = .moveDown        // Down Arrow or S
+                default:      action = nil
                 }
                 if let action, handler(action) {
                     return nil

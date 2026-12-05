@@ -966,6 +966,8 @@ private:
                     std::memcpy(&dy, &payload[4], 4);
                     std::memcpy(&dz, &payload[8], 4);
                     std::memcpy(&scale, &payload[12], 4);
+                    LOGI("PANEL_TRANSFORM panel=%u dx=%.2f dy=%.2f dz=%.2f scale=%.2f",
+                         panelId, dx, dy, dz, scale);
                     if (dx != 0.0f || dy != 0.0f) workspace_.movePanel(panelId, dx, dy, head.pos, true);
                     if (dz != 0.0f) workspace_.adjustPanelDepth(panelId, dz, head.pos);
                     if (scale > 0.1f && std::fabs(scale - 1.0f) > 1e-4f) workspace_.scalePanel(panelId, scale);
