@@ -67,7 +67,6 @@ public class SpatialActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         enterImmersiveMode();
 
         for (int i = 0; i < MAX_PANELS; i++) {
@@ -81,6 +80,7 @@ public class SpatialActivity extends Activity {
     protected void onResume() {
         super.onResume();
         enterImmersiveMode();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Log.i(TAG_XR, "SpatialActivity onResume — starting native OpenXR SixDof engine");
         nativeStart(getApplicationContext());
     }
@@ -88,6 +88,7 @@ public class SpatialActivity extends Activity {
     @Override
     protected void onPause() {
         Log.i(TAG_XR, "SpatialActivity onPause — pausing native OpenXR engine cleanly");
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         nativeStop();
         for (int i = 0; i < MAX_PANELS; i++) {
             if (decoderSlots[i] != null) {
@@ -171,6 +172,18 @@ public class SpatialActivity extends Activity {
         if (panelId < 0 || panelId >= MAX_PANELS) return;
         boolean isKeyFrame = (frameFlags & 0x1) != 0;
         decoderSlots[panelId].decodeFrame(data, isKeyFrame);
+    }
+
+    /** Called from native OpenXR engine when glasses stay completely stationary vs worn. */
+    public void onNativeKeepScreenOnChanged(boolean keepOn) {
+        runOnUiThread(() -> {
+            if (keepOn) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+            Log.i(TAG_XR, "FLAG_KEEP_SCREEN_ON -> " + keepOn);
+        });
     }
 
     /** Called once on GL/XR thread when OpenXR session reaches FOCUSED state. */

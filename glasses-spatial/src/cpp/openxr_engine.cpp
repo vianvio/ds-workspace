@@ -90,6 +90,7 @@ public:
             onVideoConfigMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeVideoConfig", "(IIII[B)V");
             onVideoFrameMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeVideoFrame", "(II[B)V");
             onFocusedOnceMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeSixDofFocused", "()V");
+            onKeepScreenOnMethod_     = env->GetMethodID(activityClassGlobal_, "onNativeKeepScreenOnChanged", "(Z)V");
         }
 
         sessionState_ = XR_SESSION_STATE_UNKNOWN;
@@ -100,6 +101,8 @@ public:
         yawAnchorValid_ = false;
         yawDriftRad_ = 0.0f;
         vioPosLocked_ = false;
+        screenKeepOnActive_ = true;
+        stillAnchorValid_ = false;
         recenterRequested_.store(true);
         running_.store(true);
         sensorThread_ = std::thread(&OpenXREngine::qtiSensorLoop, this);
@@ -670,6 +673,50 @@ private:
 
                     // Periodic pose + drift-compensation telemetry (1.5s)
                     auto nowClock = std::chrono::steady_clock::now();
+                    // Smart auto-sleep detection using zero-drift QTI DSP quaternion:
+                    // - When worn on a human head, subtle micro-motion always exceeds 0.35 deg within seconds.
+                    // - When taken off and placed on a desk (<0.35 deg for 20s), release FLAG_KEEP_SCREEN_ON
+                    //   so Android's native screen timeout cleanly sleeps the glasses and saves battery!
+                    if (qtiReady) {
+                        dsw::Quat curQti;
+                        {
+                            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+                            curQti = qtiQuat_;
+                        }
+                        if (!stillAnchorValid_ || wantRecenter) {
+                            stillAnchorQti_ = curQti;
+                            lastMotionTime_ = nowClock;
+                            stillAnchorValid_ = true;
+                        } else {
+                            float dotVal = std::fabs(
+                                curQti.x * stillAnchorQti_.x + curQti.y * stillAnchorQti_.y +
+                                curQti.z * stillAnchorQti_.z + curQti.w * stillAnchorQti_.w
+                            );
+                            float angleDeg = 2.0f * std::acos(std::clamp(dotVal, 0.0f, 1.0f)) * 57.2958f;
+                            if (angleDeg > 0.35f) {
+                                stillAnchorQti_ = curQti;
+                                lastMotionTime_ = nowClock;
+                                if (!screenKeepOnActive_) {
+                                    screenKeepOnActive_ = true;
+                                    LOGI("Head motion detected (%.2f deg) — re-enabling FLAG_KEEP_SCREEN_ON", angleDeg);
+                                    if (env && activityGlobal_ && onKeepScreenOnMethod_) {
+                                        env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_TRUE);
+                                    }
+                                }
+                            } else if (screenKeepOnActive_) {
+                                auto stillSec = std::chrono::duration_cast<std::chrono::seconds>(nowClock - lastMotionTime_).count();
+                                if (stillSec >= 20) {
+                                    screenKeepOnActive_ = false;
+                                    LOGI("Glasses stationary for %llds (<0.35 deg) — releasing FLAG_KEEP_SCREEN_ON for auto-sleep",
+                                         static_cast<long long>(stillSec));
+                                    if (env && activityGlobal_ && onKeepScreenOnMethod_) {
+                                        env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_FALSE);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tLastPoseLog).count() >= 1500) {
                         tLastPoseLog = nowClock;
                         LOGI("6DoF POSE: pos=(%.3f, %.3f, %.3f) vioLock=%d yaw=%.1f rawXrYaw=%.1f driftComp=%+.2fdeg pitch=%.1f hover=%d",
@@ -805,7 +852,12 @@ private:
                             qw = sq > 0.0f ? std::sqrt(sq) : 0.0f;
                         }
                         // Verified on INMO Future: -Z_body is optical forward, ENU +Z is world UP
-                        dsw::Vec3 fwdEnu = dsw::rotateByQuat({qx, qy, qz, qw}, {0.0f, 0.0f, -1.0f});
+                        dsw::Quat qtiQ{qx, qy, qz, qw};
+                        {
+                            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+                            qtiQuat_ = qtiQ;
+                        }
+                        dsw::Vec3 fwdEnu = dsw::rotateByQuat(qtiQ, {0.0f, 0.0f, -1.0f});
                         float horiz = std::hypot(fwdEnu.x, fwdEnu.y);
                         if (horiz > 0.25f) {
                             qtiYawRad_.store(std::atan2(fwdEnu.y, fwdEnu.x));
@@ -1041,6 +1093,12 @@ private:
     std::atomic<bool>  qtiValid_{false};
     std::atomic<bool>  qtiHorizOk_{false};
     std::atomic<float> qtiYawRad_{0.0f};
+    std::mutex qtiQuatMu_;
+    dsw::Quat  qtiQuat_{0.0f, 0.0f, 0.0f, 1.0f};
+    dsw::Quat  stillAnchorQti_{0.0f, 0.0f, 0.0f, 1.0f};
+    std::chrono::steady_clock::time_point lastMotionTime_{};
+    bool  stillAnchorValid_ = false;
+    bool  screenKeepOnActive_ = true;
     bool  yawAnchorValid_ = false;
     bool  vioPosLocked_ = false;
     float xrYawRef_ = 0.0f;
@@ -1056,6 +1114,7 @@ private:
     jmethodID onVideoConfigMethod_ = nullptr;
     jmethodID onVideoFrameMethod_ = nullptr;
     jmethodID onFocusedOnceMethod_ = nullptr;
+    jmethodID onKeepScreenOnMethod_ = nullptr;
 
     EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
     EGLConfig  eglConfig_  = nullptr;
