@@ -469,9 +469,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         spatialController.onHandStats = { stats in
+            let extra = stats.detail.map { " \($0)" } ?? ""
             AppLog.info(String(
-                format: "HandVision frame=#%llu infer=%.2fms hands=%d gesture=%d",
-                stats.framesProcessed, stats.lastInferenceMs, stats.detectedHands, stats.gesture.rawValue
+                format: "HandVision frame=#%llu infer=%.2fms hands=%d gesture=%d%@",
+                stats.framesProcessed, stats.lastInferenceMs, stats.detectedHands, stats.gesture.rawValue, extra
             ))
         }
     }

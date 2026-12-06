@@ -199,12 +199,12 @@ const char* kHandVS = R"(#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUV;
-uniform vec4 uSpan; // (uMin, uMax, fullAspect, 0)
+uniform vec4 uSpan; // (uMin, uMax, vMin, vMax)
 out vec2 vScreenUV;
 void main() {
     gl_Position = vec4(aPos.xy * 2.0, 0.0, 1.0);
     // Vision/OpenGL normalized Y: 0.0 = bottom of screen, 1.0 = top of screen
-    vScreenUV = vec2(mix(uSpan.x, uSpan.y, aPos.x + 0.5), aPos.y + 0.5);
+    vScreenUV = vec2(mix(uSpan.x, uSpan.y, aPos.x + 0.5), mix(uSpan.z, uSpan.w, aPos.y + 0.5));
 }
 )";
 
@@ -212,8 +212,8 @@ const char* kHandFS = R"(#version 300 es
 precision highp float;
 in vec2 vScreenUV;
 uniform vec4 uMeta; // (count, gesture, progress, timeSec)
-uniform vec4 uSpan; // (uMin, uMax, fullAspect, 0)
-uniform vec4 uH0;   // (u, v, pinch, 0)
+uniform vec4 uSpan; // (uMin, uMax, vMin, vMax)
+uniform vec4 uH0;   // (u, v, pinch, fullAspect)
 uniform vec4 uH1;   // (u, v, pinch, 0)
 out vec4 fragColor;
 
@@ -268,7 +268,7 @@ void main() {
     float gesture  = uMeta.y;
     float progress = uMeta.z;
     float timeSec  = uMeta.w;
-    float aspect   = uSpan.z;
+    float aspect   = uH0.w;
 
     vec3 col = drawHandRing(vScreenUV, uH0.xyz, gesture, progress, aspect, timeSec);
     if (count > 1.5) {
@@ -464,6 +464,8 @@ void GLRenderer::renderHandOverlay(
     const HandOverlayData& ov,
     float uMin,
     float uMax,
+    float vMin,
+    float vMax,
     float fullAspect,
     float timeSec
 ) {
@@ -475,8 +477,8 @@ void GLRenderer::renderHandOverlay(
 
     glUseProgram(handProg_);
     glUniform4f(uHandMeta_, static_cast<float>(ov.count), static_cast<float>(ov.gesture), ov.progress, timeSec);
-    glUniform4f(uHandSpan_, uMin, uMax, fullAspect, 0.0f);
-    glUniform4f(uHand0_, ov.h0U, ov.h0V, ov.h0Pinch, 0.0f);
+    glUniform4f(uHandSpan_, uMin, uMax, vMin, vMax);
+    glUniform4f(uHand0_, ov.h0U, ov.h0V, ov.h0Pinch, fullAspect);
     glUniform4f(uHand1_, ov.h1U, ov.h1V, ov.h1Pinch, 0.0f);
 
     glBindVertexArray(vao_);

@@ -544,8 +544,8 @@ final class SpatialWorkspaceController {
             client.sendSetHandTracking(enabled: handGestureEnabled, targetFps: 20, jpegQuality: 55)
         }
         onToast?(handGestureEnabled
-            ? "🖐️ 已开启手势控制：单手捏合拖拽/推拉 · 双手捏合缩放 · 张掌稳停回正"
-            : "已关闭手势控制（眼镜摄像头已释放省电）")
+            ? "🖐️ 已开启手势控制（零漂移锁定）：单手捏合平移 · 双手捏合缩放 · 张掌居中稳停1秒回正"
+            : "已关闭手势控制（已释放摄像头并恢复 6DoF 视觉定位）")
         onPanelsUpdated?()
     }
 

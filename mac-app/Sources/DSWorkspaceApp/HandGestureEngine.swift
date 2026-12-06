@@ -6,7 +6,7 @@ import QuartzCore
 import Vision
 
 /// Phase 3 First-Person AR Hand Gesture Engine powered by Apple Vision (`VNDetectHumanHandPoseRequest`)
-/// running natively on the Apple Silicon Neural Engine (ANE) in ~2–5 ms per 640×480 camera frame.
+/// running natively on the Apple Silicon Neural Engine (ANE) in ~6–12 ms per 640×480 camera frame.
 /// Zero external ML models, zero glasses thermal load.
 final class HandGestureEngine {
     struct Stats {
@@ -14,6 +14,7 @@ final class HandGestureEngine {
         let lastInferenceMs: Double
         let detectedHands: Int
         let gesture: SpatialProtocol.HandOverlayGesture
+        let detail: String?
     }
 
     var onAction: ((HandGestureStateMachine.Action) -> Void)?
@@ -35,6 +36,7 @@ final class HandGestureEngine {
     }()
     private var framesProcessed: UInt64 = 0
     private var lastOverlaySent = SpatialProtocol.HandOverlayState()
+    private var lastLoggedGesture: SpatialProtocol.HandOverlayGesture = .none
 
     func setEnabled(_ on: Bool) {
         slotLock.lock()
@@ -48,6 +50,7 @@ final class HandGestureEngine {
             visionQueue.async { [weak self] in
                 guard let self else { return }
                 self.stateMachine.reset()
+                self.lastLoggedGesture = .none
                 let empty = SpatialProtocol.HandOverlayState()
                 self.lastOverlaySent = empty
                 self.onOverlay?(empty)
@@ -130,12 +133,29 @@ final class HandGestureEngine {
 
         framesProcessed += 1
         let elapsedMs = (CACurrentMediaTime() - t0) * 1000.0
-        if framesProcessed == 1 || (framesProcessed % 40 == 0) || !out.actions.isEmpty {
+        let gestureChanged = (out.overlay.gesture != lastLoggedGesture)
+        if gestureChanged {
+            lastLoggedGesture = out.overlay.gesture
+        }
+
+        if framesProcessed == 1 || gestureChanged || (framesProcessed % 80 == 0) {
+            var detail: String? = nil
+            if let s = samples.first {
+                detail = String(
+                    format: "panel=%d pos=(%.2f,%.2f) scale=%.2f ratio=%.2f posture=%d open=%d",
+                    out.overlay.targetPanel,
+                    s.pinchPoint.x, s.pinchPoint.y,
+                    s.palmScale, s.pinchRatio,
+                    s.isPinchPostureValid ? 1 : 0,
+                    s.isOpenPalm ? 1 : 0
+                )
+            }
             onStats?(Stats(
                 framesProcessed: framesProcessed,
                 lastInferenceMs: elapsedMs,
                 detectedHands: samples.count,
-                gesture: out.overlay.gesture
+                gesture: out.overlay.gesture,
+                detail: detail
             ))
         }
     }
@@ -156,10 +176,10 @@ final class HandGestureEngine {
 
     private func extractHandSample(from obs: VNHumanHandPoseObservation) -> HandGestureStateMachine.HandSample? {
         guard let pts = try? obs.recognizedPoints(.all) else { return nil }
-        guard let wrist = pts[.wrist], wrist.confidence > 0.30,
-              let midMCP = pts[.middleMCP], midMCP.confidence > 0.30,
-              let thumbTip = pts[.thumbTip], thumbTip.confidence > 0.35,
-              let indexTip = pts[.indexTip], indexTip.confidence > 0.35 else {
+        guard let wrist = pts[.wrist], wrist.confidence > 0.35,
+              let midMCP = pts[.middleMCP], midMCP.confidence > 0.35,
+              let thumbTip = pts[.thumbTip], thumbTip.confidence > 0.40,
+              let indexTip = pts[.indexTip], indexTip.confidence > 0.40 else {
             return nil
         }
 
@@ -169,7 +189,7 @@ final class HandGestureEngine {
         let pIndex = HandGestureStateMachine.Point2D(x: Float(indexTip.location.x), y: Float(indexTip.location.y))
 
         let palmScale = pWrist.distance(to: pMidMCP)
-        guard palmScale > 0.03 else { return nil }
+        guard palmScale > 0.035 else { return nil }
 
         let pinchPoint = HandGestureStateMachine.Point2D(
             x: 0.5 * (pThumb.x + pIndex.x),
@@ -181,21 +201,42 @@ final class HandGestureEngine {
         )
         let pinchDist = pThumb.distance(to: pIndex)
         let pinchRatio = pinchDist / palmScale
+        let dIndex = pIndex.distance(to: pWrist) / palmScale
+
+        // Measure non-pinching fingertips relative to wrist to distinguish deliberate OK-pinch
+        // from closed fists, relaxed typing/mouse hands, and side-profile 2D tip overlaps.
+        var maxOtherExt: Float = 0
+        var visibleOtherCount = 0
+        var dMid: Float = 0
+        var dRng: Float = 0
+        var dLit: Float = 0
+        if let midTip = pts[.middleTip], midTip.confidence > 0.38 {
+            dMid = HandGestureStateMachine.Point2D(x: Float(midTip.location.x), y: Float(midTip.location.y)).distance(to: pWrist) / palmScale
+            maxOtherExt = max(maxOtherExt, dMid)
+            visibleOtherCount += 1
+        }
+        if let ringTip = pts[.ringTip], ringTip.confidence > 0.38 {
+            dRng = HandGestureStateMachine.Point2D(x: Float(ringTip.location.x), y: Float(ringTip.location.y)).distance(to: pWrist) / palmScale
+            maxOtherExt = max(maxOtherExt, dRng)
+            visibleOtherCount += 1
+        }
+        if let littleTip = pts[.littleTip], littleTip.confidence > 0.38 {
+            dLit = HandGestureStateMachine.Point2D(x: Float(littleTip.location.x), y: Float(littleTip.location.y)).distance(to: pWrist) / palmScale
+            maxOtherExt = max(maxOtherExt, dLit)
+            visibleOtherCount += 1
+        }
+
+        // Valid deliberate pinch posture (for ENGAGING a new pinch):
+        //  - High tip confidence (rejects occluded back-of-hand hallucinated tip collapse)
+        //  - Index tip clearly extended beyond the knuckle line (rejects tightly curled fists)
+        //  - At least one non-pinching finger not tightly curled into palm (anti-fist gate)
+        let tipsConfident = thumbTip.confidence >= 0.48 && indexTip.confidence >= 0.48
+        let notCurledFist = (visibleOtherCount > 0) ? (maxOtherExt >= 1.05) : (pinchRatio < 0.24)
+        let isPinchPostureValid = tipsConfident && dIndex >= 1.00 && notCurledFist
 
         // Open palm check: all 4 fingertips clearly extended away from wrist AND thumb open
-        var isOpenPalm = false
-        if pinchRatio >= 0.65,
-           let midTip = pts[.middleTip], midTip.confidence > 0.40,
-           let ringTip = pts[.ringTip], ringTip.confidence > 0.40,
-           let littleTip = pts[.littleTip], littleTip.confidence > 0.40 {
-            let dIdx = pIndex.distance(to: pWrist) / palmScale
-            let dMid = HandGestureStateMachine.Point2D(x: Float(midTip.location.x), y: Float(midTip.location.y)).distance(to: pWrist) / palmScale
-            let dRng = HandGestureStateMachine.Point2D(x: Float(ringTip.location.x), y: Float(ringTip.location.y)).distance(to: pWrist) / palmScale
-            let dLit = HandGestureStateMachine.Point2D(x: Float(littleTip.location.x), y: Float(littleTip.location.y)).distance(to: pWrist) / palmScale
-            if dIdx >= 1.40 && dMid >= 1.45 && dRng >= 1.38 && dLit >= 1.25 {
-                isOpenPalm = true
-            }
-        }
+        let isOpenPalm = (pinchRatio >= 0.65)
+            && (dIndex >= 1.40) && (dMid >= 1.45) && (dRng >= 1.38) && (dLit >= 1.25)
 
         let avgConf = (wrist.confidence + midMCP.confidence + thumbTip.confidence + indexTip.confidence) * 0.25
         return HandGestureStateMachine.HandSample(
@@ -204,6 +245,7 @@ final class HandGestureEngine {
             palmScale: palmScale,
             pinchRatio: pinchRatio,
             isOpenPalm: isOpenPalm,
+            isPinchPostureValid: isPinchPostureValid,
             confidence: avgConf
         )
     }

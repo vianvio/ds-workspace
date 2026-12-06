@@ -38,12 +38,14 @@ public:
     );
 
     /// Renders additive AR hand gesture feedback rings onto the currently bound viewport.
-    /// `uMin..uMax` maps viewport X into full display U (0..0.5 / 0.5..1.0 for Split-Tile Full-HD,
-    /// or 0..1 for Stereo 3D) so indicators never tear across the center seam.
+    /// `uMin..uMax` and `vMin..vMax` map viewport [0..1] into full display UV (including any
+    /// Split-Tile ATW guard-band overscan) so indicators never tear across the center seam.
     void renderHandOverlay(
         const HandOverlayData& ov,
         float uMin,
         float uMax,
+        float vMin,
+        float vMax,
         float fullAspect,
         float timeSec
     );

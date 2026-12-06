@@ -81,6 +81,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     private native void nativeRecenter();
     private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
     private native void nativeSendHandCameraFrame(int width, int height, int rotationDeg, byte[] jpegBytes);
+    private native void nativeOnHandCameraClosed();
 
     private final PanelDecoderSlot[] decoderSlots = new PanelDecoderSlot[MAX_PANELS];
     private final AudioPlayerSlot audioPlayer = new AudioPlayerSlot();
@@ -815,15 +816,20 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
             CameraCaptureSession s;
             CameraDevice d;
             ImageReader r;
+            boolean stillActive;
             synchronized (lock) {
                 s = session; session = null;
                 d = device; device = null;
                 r = reader; reader = null;
+                stillActive = active;
             }
             try { if (s != null) s.close(); } catch (Exception ignored) {}
             try { if (d != null) d.close(); } catch (Exception ignored) {}
             try { if (r != null) r.close(); } catch (Exception ignored) {}
             Log.i(TAG_CAM, "HandCameraStreamer stopped and camera released cleanly.");
+            if (d != null && !stillActive && engineStarted) {
+                nativeOnHandCameraClosed();
+            }
         }
 
         private void onImageAvailable(ImageReader r) {

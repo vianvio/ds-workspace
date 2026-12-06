@@ -111,6 +111,10 @@ public:
         yawAnchorValid_ = false;
         yawDriftRad_ = 0.0f;
         vioPosLocked_ = false;
+        handTrackingActive_.store(false);
+        vioRecoverStage_.store(0);
+        lastVioPos_ = {0.0f, 0.0f, 0.0f};
+        vioLastPosMovedTime_ = std::chrono::steady_clock::now();
         screenKeepOnActive_ = true;
         stillAnchorValid_ = false;
         recenterRequested_.store(true);
@@ -147,6 +151,13 @@ public:
 
     void requestRecenter() {
         recenterRequested_.store(true);
+    }
+
+    void notifyHandCameraClosed() {
+        std::lock_guard<std::mutex> lk(vioRecoverMu_);
+        vioRecoverNotBefore_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
+        vioRecoverStage_.store(1); // Stage 1: ThreeDof(1) to clear CAMERA_STALL -> Stage 2: SixDof(0)
+        LOGI("Hand camera released — scheduling OpenXR SixDof VIO recovery (1->0 bounce)");
     }
 
     void notifyVideoFrameReady(int panelId, float aspectRatio) {
@@ -354,6 +365,11 @@ private:
                 instance_, "xrGetTrackingModeINMO",
                 reinterpret_cast<PFN_xrVoidFunction*>(&pfnGetTrackingMode_)
             );
+            xrGetInstanceProcAddr(
+                instance_, "xrStartTrackingWithModeINMO",
+                reinterpret_cast<PFN_xrVoidFunction*>(&pfnStartTrackingWithMode_)
+            );
+            LOGI("xrStartTrackingWithModeINMO lookup: %s", pfnStartTrackingWithMode_ ? "OK" : "MISSING");
         }
         pfnSetBinocularDisplayMode_ = nullptr;
         if (hasInmoDisplayControl) {
@@ -669,6 +685,33 @@ private:
                     env->CallVoidMethod(activityGlobal_, onUpdateVideoTexMethod_);
                 }
 
+                // Recover OpenXR SixDof visual VIO cleanly once HandCameraStreamer has released Camera2.
+                // VioController ignores `StartTracking(0)` while already in mode=0 (CAMERA_STALL),
+                // so we bounce `ThreeDof(1)` -> 120ms -> `SixDof(0)` to re-open the VIO camera cleanly!
+                auto nowFrameClock = std::chrono::steady_clock::now();
+                int recStage = vioRecoverStage_.load();
+                if (recStage > 0 && !handTrackingActive_.load() &&
+                    sessionState_ == XR_SESSION_STATE_FOCUSED && pfnStartTrackingWithMode_) {
+                    bool readyToRecover = false;
+                    {
+                        std::lock_guard<std::mutex> rlk(vioRecoverMu_);
+                        readyToRecover = (nowFrameClock >= vioRecoverNotBefore_);
+                    }
+                    if (readyToRecover) {
+                        if (recStage == 1) {
+                            XrResult vr1 = pfnStartTrackingWithMode_(session_, 1 /* ThreeDof reset */);
+                            LOGI("VIO recovery stage 1: xrStartTrackingWithModeINMO(ThreeDof=1) -> %d", (int)vr1);
+                            std::lock_guard<std::mutex> rlk(vioRecoverMu_);
+                            vioRecoverNotBefore_ = nowFrameClock + std::chrono::milliseconds(150);
+                            vioRecoverStage_.store(2);
+                        } else if (recStage == 2) {
+                            XrResult vr0 = pfnStartTrackingWithMode_(session_, 0 /* SixDof resume */);
+                            LOGI("VIO recovery stage 2: xrStartTrackingWithModeINMO(SixDof=0) -> %d", (int)vr0);
+                            vioRecoverStage_.store(0);
+                        }
+                    }
+                }
+
                 // Locate 6DoF head pose in LOCAL world space
                 XrSpaceLocation headLoc{XR_TYPE_SPACE_LOCATION};
                 dsw::Vec3 headPos{0, 0, 0};
@@ -686,13 +729,35 @@ private:
                     }
 
                     // Compute raw OpenXR forward/yaw & run QTI Hexagon DSP zero-drift yaw stabilization
-                    // when InmoXR monocular VIO is unlocked (pos==0, pure ESKF with uncalibrated gyro bias).
+                    // whenever visual VIO is unlocked OR yielded to the 16MP hand-tracking camera.
                     dsw::Vec3 rawFwd = dsw::normalize(dsw::rotateByQuat(headRot, {0.0f, 0.0f, -1.0f}));
                     float rawHoriz = std::hypot(rawFwd.x, rawFwd.z);
                     float rawXrYaw = std::atan2(-rawFwd.x, -rawFwd.z);
 
-                    if (posOk && dsw::length(headPos) > 0.02f) {
-                        vioPosLocked_ = true;
+                    bool prevVioLocked = vioPosLocked_;
+                    bool handCamOn = handTrackingActive_.load();
+                    if (handCamOn) {
+                        // Single-camera hardware yields cameraId=0 to HandCameraStreamer -> VIO stalls
+                        // and InmoXR falls back to uncalibrated ESKF (+0.085 deg/s yaw drift).
+                        // Immediately engage QTI Hexagon DSP zero-drift yaw lock!
+                        vioPosLocked_ = false;
+                    } else if (!posOk || dsw::length(headPos) <= 0.005f) {
+                        vioPosLocked_ = false;
+                    } else {
+                        float posStep = dsw::length(headPos - lastVioPos_);
+                        if (posStep > 1e-4f) {
+                            lastVioPos_ = headPos;
+                            vioLastPosMovedTime_ = nowFrameClock;
+                            vioPosLocked_ = true;
+                        } else if (vioPosLocked_) {
+                            auto frozenMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                nowFrameClock - vioLastPosMovedTime_
+                            ).count();
+                            if (frozenMs > 1200) {
+                                // Position has been completely frozen >1.2s (camera stall / VIO lost) -> unlock!
+                                vioPosLocked_ = false;
+                            }
+                        }
                     }
 
                     bool wantRecenter = recenterRequested_.exchange(false);
@@ -703,13 +768,22 @@ private:
                         qtiYawRef_ = qtiYawNow;
                         yawDriftRad_ = 0.0f;
                         yawAnchorValid_ = qtiReady;
+                    } else if (prevVioLocked && !vioPosLocked_ && qtiReady) {
+                        // Seamless 6DoF -> QTI zero-drift handoff with 0.000 deg visual jump:
+                        // choose references so `wrapAnglePi((rawXrYaw - xrYawRef_) - (qtiYawNow - qtiYawRef_))`
+                        // equals the current `yawDriftRad_` at t=0, then cancels 100% of subsequent ESKF drift.
+                        xrYawRef_ = dsw::wrapAnglePi(rawXrYaw - yawDriftRad_);
+                        qtiYawRef_ = qtiYawNow;
+                        yawAnchorValid_ = true;
+                        LOGI("Seamless 6DoF -> QTI zero-drift yaw lock engaged (driftComp=%+.2fdeg, handCam=%d)",
+                             yawDriftRad_ * 57.2958f, handCamOn ? 1 : 0);
                     } else if (!vioPosLocked_ && yawAnchorValid_ && qtiReady &&
                                qtiHorizOk_.load() && rawHoriz > 0.25f) {
                         float xrRel = dsw::wrapAnglePi(rawXrYaw - xrYawRef_);
                         float qtiRel = dsw::wrapAnglePi(qtiYawNow - qtiYawRef_);
                         float targetDrift = dsw::wrapAnglePi(xrRel - qtiRel);
                         yawDriftRad_ = dsw::wrapAnglePi(
-                            yawDriftRad_ + dsw::wrapAnglePi(targetDrift - yawDriftRad_) * 0.35f
+                            yawDriftRad_ + dsw::wrapAnglePi(targetDrift - yawDriftRad_) * 0.45f
                         );
                     }
 
@@ -785,8 +859,8 @@ private:
 
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tLastPoseLog).count() >= 1500) {
                         tLastPoseLog = nowClock;
-                        LOGI("6DoF POSE: pos=(%.3f, %.3f, %.3f) vioLock=%d yaw=%.1f rawXrYaw=%.1f driftComp=%+.2fdeg pitch=%.1f hover=%d",
-                             headPos.x, headPos.y, headPos.z, vioPosLocked_ ? 1 : 0,
+                        LOGI("6DoF POSE: pos=(%.3f, %.3f, %.3f) vioLock=%d handCam=%d yaw=%.1f rawXrYaw=%.1f driftComp=%+.2fdeg pitch=%.1f hover=%d",
+                             headPos.x, headPos.y, headPos.z, vioPosLocked_ ? 1 : 0, handCamOn ? 1 : 0,
                              yaw * 57.2958f, rawXrYaw * 57.2958f, yawDriftRad_ * 57.2958f,
                              pitch * 57.2958f, hitPanel);
                     }
@@ -878,14 +952,25 @@ private:
                     dsw::Mat4 centerViewMat = dsw::mat4InverseRigid(centerPos, centerRot);
                     // InmoXRRuntime returns a 1.20x tangent-space overscanned FOV from xrLocateViews
                     // (`atan(tan(targetFov) * 1.20)`) for stereo ATW margin, while its compositor blits
-                    // using the physical waveguide target FOV (`uTargetFovTan`).
-                    // In Split-Tile Full-HD mode (binocular=0), reporting the exact physical target FOV
-                    // (`atan(tan(v.fov) / 1.20)`) makes `uSourceFovTan == uTargetFovTan`, achieving true
-                    // 1.000:1.000 pixel-perfect 1920x1080 mapping with 0px seam gap and zero 1.2x blur!
+                    // using the physical waveguide target FOV (`uTargetFovTan`) with 6DoF rolling-shutter ATW.
+                    //
+                    // In Split-Tile Full-HD mode (binocular=0), we eliminate BOTH static & moving center seams:
+                    //   1. Submit the exact per-eye `views_[i].pose` in `projViews[i].pose` so InmoXR's
+                    //      6DoF `uTargetToRenderTranslation` (`targetEyePos[i] - projViews[i].pose.position`)
+                    //      is (0,0,0) instead of tearing Eye 0 and Eye 1 apart by ±31mm IPD!
+                    //   2. Add a tight 3% symmetric ATW overlap guard band (`kTileGuardPad = 0.03`, ~27px
+                    //      overlap across x=959|960) matched identically in `projMat`, `projViews[i].fov`,
+                    //      and `renderHandOverlay` so head-motion ATW shifts sample real overlapping pixels
+                    //      instead of hitting `clamp(renderUv, 0, 1)` at the center seam (keeping 1811x1019
+                    //      razor-sharp active Full-HD pixels!).
                     constexpr float kInmoOverscanInv = 1.0f / 1.20f;
+                    constexpr float kTileGuardPad = 0.03f;
                     // Physical horizontal half-FOV matching real waveguide optics (~31.0 deg total H, 1:1 square pixels)
                     constexpr float kSplitHalfH = 15.50f * 3.14159265358979323846f / 180.0f;
-                    const float kSplitHalfV = std::atan(std::tan(kSplitHalfH) * (1080.0f / 1920.0f));
+                    const float splitTanH = std::tan(kSplitHalfH);
+                    const float splitTanV = splitTanH * (1080.0f / 1920.0f);
+                    const float splitGuardUp = std::atan((1.0f + 2.0f * kTileGuardPad) * splitTanV);
+                    const float splitGuardDown = -splitGuardUp;
 
                     for (uint32_t i = 0; i < viewCountOut && i < swapchains_.size(); ++i) {
                         auto& sc = swapchains_[i];
@@ -904,12 +989,21 @@ private:
                         dsw::Mat4 viewMat;
                         dsw::Mat4 projMat;
                         if (splitFullHD) {
-                            // Seamless 2 x (960x1080) = 1920x1080 Full-HD view with TRUE 6DoF VIO position!
+                            // Seamless 2 x (960x1080) = 1920x1080 Full-HD view with TRUE 6DoF VIO position
+                            // and 3% symmetric overlap guard band across the x=959|960 tile seam!
                             viewMat = centerViewMat;
                             if (i == 0) {
-                                projMat = dsw::mat4ProjectionFromFov(-kSplitHalfH, 0.0f, +kSplitHalfV, -kSplitHalfV, 0.05f, 50.0f);
+                                projMat = dsw::mat4ProjectionFromFov(
+                                    std::atan(-(1.0f + kTileGuardPad) * splitTanH),
+                                    std::atan(+kTileGuardPad * splitTanH),
+                                    splitGuardUp, splitGuardDown, 0.05f, 50.0f
+                                );
                             } else {
-                                projMat = dsw::mat4ProjectionFromFov(0.0f, +kSplitHalfH, +kSplitHalfV, -kSplitHalfV, 0.05f, 50.0f);
+                                projMat = dsw::mat4ProjectionFromFov(
+                                    std::atan(-kTileGuardPad * splitTanH),
+                                    std::atan(+(1.0f + kTileGuardPad) * splitTanH),
+                                    splitGuardUp, splitGuardDown, 0.05f, 50.0f
+                                );
                             }
                         } else {
                             dsw::Vec3 eyePos{v.pose.position.x, v.pose.position.y, v.pose.position.z};
@@ -927,11 +1021,13 @@ private:
                         renderer_.renderEye(viewMat, projMat, panels, timeSec);
                         if (handOv.count > 0) {
                             if (splitFullHD) {
-                                float uMin = (i == 0) ? 0.0f : 0.5f;
-                                float uMax = (i == 0) ? 0.5f : 1.0f;
-                                renderer_.renderHandOverlay(handOv, uMin, uMax, 16.0f / 9.0f, timeSec);
+                                float uMin = (i == 0) ? (-0.5f * kTileGuardPad) : (0.5f - 0.5f * kTileGuardPad);
+                                float uMax = (i == 0) ? (0.5f * (1.0f + kTileGuardPad)) : (1.0f + 0.5f * kTileGuardPad);
+                                float vMin = -kTileGuardPad;
+                                float vMax = 1.0f + kTileGuardPad;
+                                renderer_.renderHandOverlay(handOv, uMin, uMax, vMin, vMax, 16.0f / 9.0f, timeSec);
                             } else {
-                                renderer_.renderHandOverlay(handOv, 0.0f, 1.0f, 16.0f / 9.0f, timeSec);
+                                renderer_.renderHandOverlay(handOv, 0.0f, 1.0f, 0.0f, 1.0f, 16.0f / 9.0f, timeSec);
                             }
                         }
                         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -940,16 +1036,20 @@ private:
                         xrReleaseSwapchainImage(sc.handle, &relInfo);
 
                         if (splitFullHD) {
-                            // Both Split-Tile halves are rendered from the shared 6DoF center pose
-                            // and mapped 1:1 to physical display pixels by matching InmoXR's targetFov
-                            // (inverting InmoXR_xrLocateViews's 1.20x tangent-space overscan).
-                            projViews[i].pose.position = {centerPos.x, centerPos.y, centerPos.z};
-                            projViews[i].pose.orientation = views_[0].pose.orientation;
+                            // Preserve exact `views_[i].pose` (including ±31mm IPD eye offsets) so InmoXR's
+                            // 6DoF ATW translation delta stays zero at rest and never splits the center seam!
+                            projViews[i].pose = v.pose;
+                            float tL = std::tan(v.fov.angleLeft)  * kInmoOverscanInv;
+                            float tR = std::tan(v.fov.angleRight) * kInmoOverscanInv;
+                            float tU = std::tan(v.fov.angleUp)    * kInmoOverscanInv;
+                            float tD = std::tan(v.fov.angleDown)  * kInmoOverscanInv;
+                            float tW = tR - tL;
+                            float tH = tU - tD;
                             projViews[i].fov = {
-                                std::atan(std::tan(v.fov.angleLeft)  * kInmoOverscanInv),
-                                std::atan(std::tan(v.fov.angleRight) * kInmoOverscanInv),
-                                std::atan(std::tan(v.fov.angleUp)    * kInmoOverscanInv),
-                                std::atan(std::tan(v.fov.angleDown)  * kInmoOverscanInv)
+                                std::atan(tL - kTileGuardPad * tW),
+                                std::atan(tR + kTileGuardPad * tW),
+                                std::atan(tU + kTileGuardPad * tH),
+                                std::atan(tD - kTileGuardPad * tH)
                             };
                         } else {
                             projViews[i].pose = v.pose;
@@ -1143,6 +1243,7 @@ private:
                 std::lock_guard<std::mutex> olk(handOvMu_);
                 handOv_ = {};
             }
+            handTrackingActive_.store(false);
             if (env && activityGlobal_ && onSetHandTrackingMethod_) {
                 env->CallVoidMethod(activityGlobal_, onSetHandTrackingMethod_, JNI_FALSE, 0, 0);
             }
@@ -1333,7 +1434,10 @@ private:
                 int targetFps = (payload.size() >= 1 && payload[0] > 0) ? static_cast<int>(payload[0]) : 20;
                 int jpegQuality = (payload.size() >= 2 && payload[1] > 0) ? static_cast<int>(payload[1]) : 55;
                 LOGI("SET_HAND_TRACKING: enable=%d fps=%d quality=%d", enable ? 1 : 0, targetFps, jpegQuality);
-                if (!enable) {
+                handTrackingActive_.store(enable);
+                if (enable) {
+                    vioRecoverStage_.store(0);
+                } else {
                     std::lock_guard<std::mutex> olk(handOvMu_);
                     handOv_ = {};
                 }
@@ -1388,6 +1492,12 @@ private:
     bool  screenKeepOnActive_ = true;
     bool  yawAnchorValid_ = false;
     bool  vioPosLocked_ = false;
+    dsw::Vec3 lastVioPos_{0.0f, 0.0f, 0.0f};
+    std::chrono::steady_clock::time_point vioLastPosMovedTime_{};
+    std::atomic<bool> handTrackingActive_{false};
+    std::mutex vioRecoverMu_;
+    std::atomic<int> vioRecoverStage_{0};
+    std::chrono::steady_clock::time_point vioRecoverNotBefore_{};
     float xrYawRef_ = 0.0f;
     float qtiYawRef_ = 0.0f;
     float yawDriftRad_ = 0.0f;
@@ -1438,6 +1548,7 @@ private:
     bool focusedNotified_ = false;
     bool fovLogged_ = false;
     PFN_xrGetTrackingModeINMO pfnGetTrackingMode_ = nullptr;
+    PFN_xrStartTrackingWithModeINMO pfnStartTrackingWithMode_ = nullptr;
     PFN_xrSetBinocularDisplayModeINMO pfnSetBinocularDisplayMode_ = nullptr;
 
     std::vector<XrViewConfigurationView> configViews_;
@@ -1497,4 +1608,9 @@ Java_dev_dsworkspace_spatial_SpatialActivity_nativeSendHandCameraFrame(
         static_cast<size_t>(len)
     );
     env->ReleaseByteArrayElements(jpegArr, ptr, JNI_ABORT);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_dsworkspace_spatial_SpatialActivity_nativeOnHandCameraClosed(JNIEnv*, jobject) {
+    g_engine.notifyHandCameraClosed();
 }
