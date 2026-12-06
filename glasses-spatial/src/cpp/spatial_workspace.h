@@ -12,19 +12,30 @@ namespace dsw {
 
 constexpr int kMaxSpatialPanels = 4;
 
+enum class WorkspaceLayoutMode : int {
+    CurvedArc = 0, // Ergonomic equal-distance arc facing the user, flush top/bottom edges
+    FlatWall  = 1, // Single mathematically flat plane (all panels share identical yaw, pitch=0, roll=0)
+};
+
 struct SpatialPanel {
     int id = 0;
     bool visible = false;
     bool hasVideoStream = false;
 
-    // 6DoF world-locked pose in OpenXR LOCAL space (meters)
-    Vec3 position{0.0f, 0.0f, -1.65f};
+    // World-locked pose in OpenXR/OpenGL LOCAL space (meters)
+    Vec3 position{0.0f, 0.0f, -1.85f};
     float yawRad = 0.0f;
     float pitchRad = 0.0f;
+    float rollRad = 0.0f;
 
     // Free continuous scaling & aspect ratio
-    float widthMeters = 1.15f;
+    // Default height=0.60m at dist=1.85m -> 16:9 width=1.067m (~32.2 deg of 36.7 deg FoV = ~1685px crisp!)
+    float widthMeters = 1.0667f;
     float aspectRatio = 16.0f / 9.0f;
+
+    // Decoded source video resolution (used by CAS sharpening shader for exact texel step)
+    int videoWidth = 1920;
+    int videoHeight = 1080;
 
     // Visual accent & interactive pointer state
     float accentR = 0.10f;
@@ -45,7 +56,7 @@ struct SpatialPanel {
     }
 
     Quat orientation() const {
-        return quatFromYawPitch(yawRad, pitchRad);
+        return quatFromYawPitchRoll(yawRad, pitchRad, rollRad);
     }
 
     Mat4 modelMatrix() const {
@@ -57,49 +68,74 @@ struct SpatialPanel {
     }
 };
 
-/// Thread-safe 6DoF multi-screen workspace state.
-/// Supports independent panel placement, free continuous scaling, Z-depth push/pull,
-/// workspace recentering to current head pose, and gaze/pointer ray intersection.
+/// Thread-safe multi-screen spatial workspace state.
+/// Supports flush equal-height CurvedArc & FlatWall alignment, manual yaw/pitch/roll rotation,
+/// independent placement without accidental pitch tilting, continuous scaling, Z-depth push/pull,
+/// workspace recentering, and gaze/pointer ray intersection.
 class SpatialWorkspace {
 public:
+    static constexpr float kDefaultDistanceMeters = 1.85f;
+    static constexpr float kDefaultHeightMeters   = 0.60f;
+    static constexpr float kDefaultGapMeters      = 0.06f;
+
     SpatialWorkspace() {
         resetDefaultLayout({0.0f, 0.0f, 0.0f}, 0.0f);
     }
 
     void resetDefaultLayout(const Vec3& headPos, float headYawRad) {
         std::lock_guard<std::mutex> lock(mu_);
-        // Place 3 independent 6DoF spatial screens in an ergonomic arc tailored to INMO Future FoV:
-        //   Panel 0 (Center): Mac Virtual Display #1 (Cyan)  — ~25.5 deg horizontal FoV (fits cleanly inside lens!)
-        //   Panel 1 (Left)  : RustDesk Remote PC #1 (Emerald)
-        //   Panel 2 (Right) : Mac Virtual Display #2 / RustDesk #2 (Amber)
-        //   Panel 3 (Hidden): Extra slot ready for dynamic add
-        const float distCenter = 1.95f;
-        const float distSide = 1.98f;
-        const float sideAngle = 0.48f; // ~27.5 deg
-
-        auto placeOnArc = [&](int idx, float arcAngle, float dist, float width,
-                              float r, float g, float b, bool vis) {
-            auto& p = panels_[idx];
-            p.id = idx;
-            p.visible = vis;
-            p.widthMeters = width;
-            p.aspectRatio = 16.0f / 9.0f;
-            float worldAngle = headYawRad + arcAngle;
-            Vec3 forward{-std::sin(worldAngle), 0.0f, -std::cos(worldAngle)};
-            p.position = headPos + forward * dist;
-            p.yawRad = worldAngle;
-            p.pitchRad = 0.0f;
-            p.accentR = r;
-            p.accentG = g;
-            p.accentB = b;
-            p.selected = (idx == 0);
+        // Initialize standard accents & visibility on first reset while keeping active stream state intact
+        const float accents[kMaxSpatialPanels][3] = {
+            {0.12f, 0.82f, 0.98f}, // Panel 0 (Center): Cyan
+            {0.16f, 0.88f, 0.56f}, // Panel 1 (Left)  : Emerald
+            {0.98f, 0.68f, 0.18f}, // Panel 2 (Right) : Amber
+            {0.78f, 0.46f, 0.98f}, // Panel 3 (Extra) : Violet
         };
+        for (int i = 0; i < kMaxSpatialPanels; ++i) {
+            auto& p = panels_[i];
+            p.id = i;
+            if (!initialized_) {
+                p.visible = (i < 3);
+                p.aspectRatio = 16.0f / 9.0f;
+            }
+            p.accentR = accents[i][0];
+            p.accentG = accents[i][1];
+            p.accentB = accents[i][2];
+            p.selected = (i == activePanelId_);
+        }
+        initialized_ = true;
+        applyAlignedLayoutLocked(headPos, headYawRad, layoutMode_, kDefaultDistanceMeters, kDefaultHeightMeters);
+    }
 
-        placeOnArc(0, 0.0f,       distCenter, 0.88f, 0.12f, 0.82f, 0.98f, true);
-        placeOnArc(1, +sideAngle, distSide,   0.82f, 0.16f, 0.88f, 0.56f, true);
-        placeOnArc(2, -sideAngle, distSide,   0.82f, 0.98f, 0.68f, 0.18f, true);
-        placeOnArc(3, 0.0f,       2.15f,      0.82f, 0.78f, 0.46f, 0.98f, false);
-        activePanelId_ = 0;
+    /// Snaps all panels cleanly into flush equal-height alignment (`CurvedArc` or `FlatWall`)
+    /// centered in front of the current head pose, preserving active video streams & aspect ratios.
+    void alignAllPanels(const Vec3& headPos, float headYawRad, WorkspaceLayoutMode mode) {
+        std::lock_guard<std::mutex> lock(mu_);
+        layoutMode_ = mode;
+        // Preserve user's chosen center-panel height & distance if reasonable, otherwise use crisp defaults
+        float baseHeight = std::clamp(panels_[0].heightMeters(), 0.35f, 1.35f);
+        float baseDist = kDefaultDistanceMeters;
+        float curDist = length(panels_[0].position - headPos);
+        if (curDist >= 0.80f && curDist <= 3.80f) {
+            baseDist = curDist;
+        }
+        applyAlignedLayoutLocked(headPos, headYawRad, mode, baseDist, baseHeight);
+    }
+
+    void alignAllPanelsCurrentMode(const Vec3& headPos, float headYawRad) {
+        std::lock_guard<std::mutex> lock(mu_);
+        float baseHeight = std::clamp(panels_[0].heightMeters(), 0.35f, 1.35f);
+        float baseDist = kDefaultDistanceMeters;
+        float curDist = length(panels_[0].position - headPos);
+        if (curDist >= 0.80f && curDist <= 3.80f) {
+            baseDist = curDist;
+        }
+        applyAlignedLayoutLocked(headPos, headYawRad, layoutMode_, baseDist, baseHeight);
+    }
+
+    WorkspaceLayoutMode layoutMode() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return layoutMode_;
     }
 
     void setPanelTexture(int panelId, uint32_t oesTexId) {
@@ -108,24 +144,29 @@ public:
         panels_[panelId].oesTexId = oesTexId;
     }
 
-    void setPanelStreamState(int panelId, bool hasStream, float aspectRatio) {
+    void setPanelVideoSize(int panelId, int width, int height) {
         std::lock_guard<std::mutex> lock(mu_);
         if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
-        panels_[panelId].hasVideoStream = hasStream;
-        panels_[panelId].videoFrameReady = hasStream;
-        if (hasStream) {
-            panels_[panelId].visible = true;
-        }
-        if (aspectRatio > 0.4f && aspectRatio < 4.0f) {
-            panels_[panelId].aspectRatio = aspectRatio;
+        if (width >= 64 && height >= 64) {
+            panels_[panelId].videoWidth = width;
+            panels_[panelId].videoHeight = height;
         }
     }
 
-    void setPanelAspect(int panelId, float aspectRatio) {
+    void setPanelStreamState(int panelId, bool hasStream, float aspectRatio) {
         std::lock_guard<std::mutex> lock(mu_);
         if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
+        auto& p = panels_[panelId];
+        p.hasVideoStream = hasStream;
+        p.videoFrameReady = hasStream;
+        if (hasStream) {
+            p.visible = true;
+        }
         if (aspectRatio > 0.4f && aspectRatio < 4.0f) {
-            panels_[panelId].aspectRatio = aspectRatio;
+            // Preserve heightMeters so mixed 16:10 + 16:9 panels stay perfectly flush top & bottom!
+            float keepHeight = p.heightMeters();
+            p.aspectRatio = aspectRatio;
+            p.widthMeters = std::clamp(keepHeight * aspectRatio, 0.45f, 3.60f);
         }
     }
 
@@ -133,6 +174,17 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
         panels_[panelId].visible = visible;
+    }
+
+    void setPanelAspect(int panelId, float aspectRatio) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
+        if (aspectRatio > 0.4f && aspectRatio < 4.0f) {
+            auto& p = panels_[panelId];
+            float keepHeight = p.heightMeters();
+            p.aspectRatio = aspectRatio;
+            p.widthMeters = std::clamp(keepHeight * aspectRatio, 0.45f, 3.60f);
+        }
     }
 
     void selectPanel(int panelId) {
@@ -144,8 +196,7 @@ public:
         }
     }
 
-    /// Push or pull a panel freely along its depth axis (solves fixed Z-depth pain point!).
-    /// positive deltaMeters -> push farther away; negative deltaMeters -> pull closer!
+    /// Push farther (+deltaMeters) or pull closer (-deltaMeters) along view line from headPos.
     void adjustPanelDepth(int panelId, float deltaMeters, const Vec3& headPos) {
         std::lock_guard<std::mutex> lock(mu_);
         if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
@@ -157,7 +208,7 @@ public:
         p.position = headPos + dir * nextDist;
     }
 
-    /// Freely resize any panel continuously (solves rigid scaling pain point!).
+    /// Freely resize any panel continuously.
     void scalePanel(int panelId, float factor) {
         std::lock_guard<std::mutex> lock(mu_);
         if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
@@ -165,23 +216,76 @@ public:
         p.widthMeters = std::clamp(p.widthMeters * factor, 0.45f, 3.60f);
     }
 
-    /// Move a panel freely in 3D space along its local right & up axes (and optionally re-orient toward head).
+    /// Move a panel cleanly in 3D space WITHOUT accidentally tilting pitch or roll!
+    /// - Vertical (`upMeters`): translates strictly along world Y, preserving level bezels.
+    /// - Horizontal (`rightMeters`):
+    ///   - In `CurvedArc` mode (when `faceHead == true`): orbits around `headPos` at constant
+    ///     horizontal radius and updates `yawRad` smoothly so the panel stays perpendicular to gaze.
+    ///   - In `FlatWall` mode (or `faceHead == false`): slides parallel along panel's horizontal
+    ///     right vector, keeping `yawRad`, `pitchRad`, and `rollRad` strictly unchanged.
     void movePanel(int panelId, float rightMeters, float upMeters, const Vec3& headPos, bool faceHead = true) {
         std::lock_guard<std::mutex> lock(mu_);
         if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
         auto& p = panels_[panelId];
-        Quat q = p.orientation();
-        Vec3 right = rotateByQuat(q, {1.0f, 0.0f, 0.0f});
-        Vec3 up = rotateByQuat(q, {0.0f, 1.0f, 0.0f});
-        p.position = p.position + right * rightMeters + up * upMeters;
-        if (faceHead) {
-            Vec3 toHead = headPos - p.position;
-            float horiz = std::sqrt(toHead.x * toHead.x + toHead.z * toHead.z);
-            if (horiz > 0.05f) {
-                p.yawRad = std::atan2(toHead.x, toHead.z);
-                p.pitchRad = std::clamp(std::atan2(-toHead.y, horiz), -0.6f, 0.6f);
+
+        if (std::fabs(rightMeters) > 1e-5f) {
+            if (layoutMode_ == WorkspaceLayoutMode::CurvedArc && faceHead) {
+                float dx = p.position.x - headPos.x;
+                float dz = p.position.z - headPos.z;
+                float r = std::hypot(dx, dz);
+                if (r > 0.2f) {
+                    // Angle of panel vector relative to -Z (left is +angle, right is -angle)
+                    float curAngle = std::atan2(-dx, -dz);
+                    float dAngle = -rightMeters / r;
+                    float nextAngle = wrapAnglePi(curAngle + dAngle);
+                    p.position.x = headPos.x - std::sin(nextAngle) * r;
+                    p.position.z = headPos.z - std::cos(nextAngle) * r;
+                    p.yawRad = nextAngle;
+                } else {
+                    Vec3 horizRight{std::cos(p.yawRad), 0.0f, -std::sin(p.yawRad)};
+                    p.position = p.position + horizRight * rightMeters;
+                }
+            } else {
+                // FlatWall or locked orientation: pure parallel slide, zero angle drift
+                Vec3 horizRight{std::cos(p.yawRad), 0.0f, -std::sin(p.yawRad)};
+                p.position = p.position + horizRight * rightMeters;
             }
         }
+
+        if (std::fabs(upMeters) > 1e-5f) {
+            p.position.y += upMeters;
+        }
+    }
+
+    /// Manually rotate a panel's yaw (turn left/right), pitch (tilt up/down), and roll (bank),
+    /// or snap its angles cleanly back to aligned (`resetToAligned = true`).
+    void rotatePanel(
+        int panelId,
+        float dYawRad,
+        float dPitchRad,
+        float dRollRad,
+        bool resetToAligned,
+        const Vec3& headPos,
+        float headYawRad
+    ) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (panelId < 0 || panelId >= kMaxSpatialPanels) return;
+        auto& p = panels_[panelId];
+        if (resetToAligned) {
+            p.pitchRad = 0.0f;
+            p.rollRad = 0.0f;
+            if (layoutMode_ == WorkspaceLayoutMode::FlatWall) {
+                p.yawRad = headYawRad;
+            } else {
+                Vec3 toHead = headPos - p.position;
+                float horiz = std::hypot(toHead.x, toHead.z);
+                p.yawRad = horiz > 0.05f ? std::atan2(toHead.x, toHead.z) : headYawRad;
+            }
+            return;
+        }
+        p.yawRad   = wrapAnglePi(p.yawRad + dYawRad);
+        p.pitchRad = std::clamp(p.pitchRad + dPitchRad, -1.05f, 1.05f); // ±60 deg
+        p.rollRad  = std::clamp(p.rollRad + dRollRad,   -0.78f, 0.78f); // ±45 deg
     }
 
     void setPanelPointer(int panelId, float u, float v) {
@@ -191,7 +295,7 @@ public:
         panels_[panelId].pointerV = std::clamp(v, 0.0f, 1.0f);
     }
 
-    /// Intersects head gaze ray with all visible 6DoF panels and updates hover state.
+    /// Intersects head gaze ray with all visible spatial panels and updates hover state.
     /// Returns hit panel ID (or -1 if looking at empty space).
     int updateGazeHover(const Vec3& rayOrigin, const Vec3& rayDir) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -231,7 +335,6 @@ public:
         if (bestId >= 0) {
             panels_[bestId].hovered = true;
             if (!panels_[bestId].hasVideoStream) {
-                // In standby/demo mode show live gaze reticle on hovered panel
                 panels_[bestId].pointerU = bestU;
                 panels_[bestId].pointerV = bestV;
             }
@@ -250,9 +353,68 @@ public:
     }
 
 private:
+    void applyAlignedLayoutLocked(
+        const Vec3& headPos,
+        float headYawRad,
+        WorkspaceLayoutMode mode,
+        float dist,
+        float targetHeight
+    ) {
+        // Equalize heights across all 4 panels so top & bottom bezels align cleanly even across 16:9 + 16:10
+        for (int i = 0; i < kMaxSpatialPanels; ++i) {
+            auto& p = panels_[i];
+            float ar = std::clamp(p.aspectRatio, 0.5f, 3.5f);
+            p.widthMeters = std::clamp(targetHeight * ar, 0.45f, 3.60f);
+            p.pitchRad = 0.0f;
+            p.rollRad = 0.0f;
+        }
+
+        Vec3 fwd{-std::sin(headYawRad), 0.0f, -std::cos(headYawRad)};
+        Vec3 right{std::cos(headYawRad), 0.0f, -std::sin(headYawRad)};
+
+        if (mode == WorkspaceLayoutMode::FlatWall) {
+            // Single flat wall perpendicular to headYawRad: zero inter-panel angle mismatch!
+            Vec3 centerPos = headPos + fwd * dist;
+            panels_[0].position = centerPos;
+            panels_[0].yawRad = headYawRad;
+
+            float offLeft  = (panels_[0].widthMeters + panels_[1].widthMeters) * 0.5f + kDefaultGapMeters;
+            float offRight = (panels_[0].widthMeters + panels_[2].widthMeters) * 0.5f + kDefaultGapMeters;
+            panels_[1].position = centerPos - right * offLeft;
+            panels_[1].yawRad = headYawRad;
+
+            panels_[2].position = centerPos + right * offRight;
+            panels_[2].yawRad = headYawRad;
+
+            // Panel 3 sits cleanly above Panel 0 (level, aligned with the wall)
+            panels_[3].position = centerPos + Vec3{0.0f, targetHeight + kDefaultGapMeters, 0.0f};
+            panels_[3].yawRad = headYawRad;
+        } else {
+            // CurvedArc: exact edge-to-edge angular spacing on a cylinder of radius `dist`
+            auto placeArc = [&](int idx, float arcAngle, float yOffset) {
+                float worldAngle = wrapAnglePi(headYawRad + arcAngle);
+                Vec3 dir{-std::sin(worldAngle), 0.0f, -std::cos(worldAngle)};
+                panels_[idx].position = headPos + dir * dist + Vec3{0.0f, yOffset, 0.0f};
+                panels_[idx].yawRad = worldAngle;
+            };
+
+            float halfA0 = std::atan((panels_[0].widthMeters * 0.5f) / dist);
+            float halfA1 = std::atan((panels_[1].widthMeters * 0.5f) / dist);
+            float halfA2 = std::atan((panels_[2].widthMeters * 0.5f) / dist);
+            float gapAng = kDefaultGapMeters / dist;
+
+            placeArc(0, 0.0f, 0.0f);
+            placeArc(1, +(halfA0 + halfA1 + gapAng), 0.0f);
+            placeArc(2, -(halfA0 + halfA2 + gapAng), 0.0f);
+            placeArc(3, 0.0f, targetHeight + kDefaultGapMeters);
+        }
+    }
+
     mutable std::mutex mu_;
     std::array<SpatialPanel, kMaxSpatialPanels> panels_{};
+    WorkspaceLayoutMode layoutMode_ = WorkspaceLayoutMode::CurvedArc;
     int activePanelId_ = 0;
+    bool initialized_ = false;
 };
 
 } // namespace dsw

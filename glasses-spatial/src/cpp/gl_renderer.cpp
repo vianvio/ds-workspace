@@ -111,6 +111,8 @@ void main() {
 )";
 
 // Zero-copy MediaCodec SurfaceTexture external OES shader for live Mac Virtual Displays & RustDesk windows!
+// Uses 4-tap rotated-grid supersampling (eliminates 1px font dropout/aliasing on OES textures without mipmaps)
+// + bounded Contrast-Adaptive Sharpening (CAS) for razor-sharp 1080p text on optical waveguides.
 static const char* kVideoFS = R"(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
@@ -119,7 +121,8 @@ uniform samplerExternalOES uVideoTex;
 uniform vec3 uAccent;
 uniform float uAspect;
 uniform vec2 uPointer;
-uniform vec3 uState; // x = hovered, y = selected, z = showPointer
+uniform vec3 uState;       // x = hovered, y = selected, z = showPointer
+uniform vec2 uTexelSize;   // (1.0 / videoWidth, 1.0 / videoHeight)
 out vec4 fragColor;
 
 float roundedBoxSDF(vec2 p, vec2 b, float r) {
@@ -127,29 +130,64 @@ float roundedBoxSDF(vec2 p, vec2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
+vec3 sampleSharpVideo(vec2 uv) {
+    vec2 du = dFdx(uv);
+    vec2 dv = dFdy(uv);
+    float footprintTexels = max(length(du / uTexelSize), length(dv / uTexelSize));
+
+    // When downsampling (>1.15 source texels per display pixel), 4-tap rotated-grid SSAA
+    // eliminates fine font shimmer & missing vertical strokes on mipmap-less OES textures.
+    vec3 center;
+    if (footprintTexels > 1.15) {
+        vec2 o1 =  0.375 * du + 0.125 * dv;
+        vec2 o2 = -0.125 * du + 0.375 * dv;
+        center = 0.25 * (
+            texture(uVideoTex, uv + o1).rgb +
+            texture(uVideoTex, uv - o1).rgb +
+            texture(uVideoTex, uv + o2).rgb +
+            texture(uVideoTex, uv - o2).rgb
+        );
+    } else {
+        center = texture(uVideoTex, uv).rgb;
+    }
+
+    // Bounded Contrast-Adaptive Sharpening (CAS): restores crisp sub-pixel font stems
+    // while strictly clamping within local neighborhood [min, max] to prevent halo ringing.
+    vec2 stepUV = max(uTexelSize, 0.5 * (abs(du) + abs(dv)));
+    vec3 n = texture(uVideoTex, uv + vec2(0.0, -stepUV.y)).rgb;
+    vec3 s = texture(uVideoTex, uv + vec2(0.0,  stepUV.y)).rgb;
+    vec3 e = texture(uVideoTex, uv + vec2( stepUV.x, 0.0)).rgb;
+    vec3 w = texture(uVideoTex, uv + vec2(-stepUV.x, 0.0)).rgb;
+
+    vec3 mn = min(center, min(min(n, s), min(e, w)));
+    vec3 mx = max(center, max(max(n, s), max(e, w)));
+    vec3 avg = 0.25 * (n + s + e + w);
+    float sharpenStrength = 0.38;
+    vec3 sharpened = center + (center - avg) * sharpenStrength;
+    return clamp(sharpened, mn, mx);
+}
+
 void main() {
     vec2 centered = (vUV - 0.5) * vec2(uAspect, 1.0);
     vec2 halfExt = vec2(uAspect * 0.5, 0.5);
-    float d = roundedBoxSDF(centered, halfExt, 0.025);
+    float d = roundedBoxSDF(centered, halfExt, 0.018);
     if (d > 0.0) discard;
 
-    // Verified on INMO Future optical waveguide (display is 180-deg rotated in screencap;
-    // direct vUV renders top of video at +Y top of 3D panel upright in the lenses).
-    vec3 videoCol = texture(uVideoTex, vUV).rgb;
+    vec3 videoCol = sampleSharpVideo(vUV);
 
-    // Subtle glowing focus frame along the edge
+    // Subtle crisp focus bezel
     float hovered = uState.x;
     float selected = uState.y;
-    float borderThick = (selected > 0.5 || hovered > 0.5) ? 0.011 : 0.005;
+    float borderThick = (selected > 0.5 || hovered > 0.5) ? 0.008 : 0.004;
     float border = smoothstep(-borderThick, -0.001, d);
-    vec3 col = mix(videoCol, uAccent, border * (selected > 0.5 ? 0.90 : 0.45));
+    vec3 col = mix(videoCol, uAccent, border * (selected > 0.5 ? 0.85 : 0.40));
 
     // Optional crisp pointer overlay
     if (uState.z > 0.5) {
         vec2 dp = (vUV - uPointer) * vec2(uAspect, 1.0);
         float dist = length(dp);
-        float dotCore = smoothstep(0.010, 0.004, dist);
-        float dotRing = smoothstep(0.004, 0.001, abs(dist - 0.015));
+        float dotCore = smoothstep(0.009, 0.003, dist);
+        float dotRing = smoothstep(0.004, 0.001, abs(dist - 0.014));
         col = mix(col, vec3(1.0), clamp(dotCore + dotRing * 0.7, 0.0, 1.0));
     }
 
@@ -221,12 +259,13 @@ bool GLRenderer::init() {
     uStandbyState_   = glGetUniformLocation(standbyProg_, "uState");
 
     if (videoProg_) {
-        uVideoMVP_     = glGetUniformLocation(videoProg_, "uMVP");
-        uVideoTex_     = glGetUniformLocation(videoProg_, "uVideoTex");
-        uVideoAccent_  = glGetUniformLocation(videoProg_, "uAccent");
-        uVideoAspect_  = glGetUniformLocation(videoProg_, "uAspect");
-        uVideoPointer_ = glGetUniformLocation(videoProg_, "uPointer");
-        uVideoState_   = glGetUniformLocation(videoProg_, "uState");
+        uVideoMVP_       = glGetUniformLocation(videoProg_, "uMVP");
+        uVideoTex_       = glGetUniformLocation(videoProg_, "uVideoTex");
+        uVideoAccent_    = glGetUniformLocation(videoProg_, "uAccent");
+        uVideoAspect_    = glGetUniformLocation(videoProg_, "uAspect");
+        uVideoPointer_   = glGetUniformLocation(videoProg_, "uPointer");
+        uVideoState_     = glGetUniformLocation(videoProg_, "uState");
+        uVideoTexelSize_ = glGetUniformLocation(videoProg_, "uTexelSize");
     }
 
     glGenVertexArrays(1, &vao_);
@@ -288,6 +327,11 @@ void GLRenderer::renderEye(
             glUniform1f(uVideoAspect_, p.aspectRatio);
             glUniform2f(uVideoPointer_, p.pointerU, p.pointerV);
             glUniform3f(uVideoState_, p.hovered ? 1.0f : 0.0f, p.selected ? 1.0f : 0.0f, p.hovered ? 1.0f : 0.0f);
+            glUniform2f(
+                uVideoTexelSize_,
+                1.0f / static_cast<float>(std::max(64, p.videoWidth)),
+                1.0f / static_cast<float>(std::max(64, p.videoHeight))
+            );
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, p.oesTexId);
             glUniform1i(uVideoTex_, 0);

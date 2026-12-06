@@ -51,6 +51,7 @@ private:
     GLint uVideoAspect_ = -1;
     GLint uVideoPointer_ = -1;
     GLint uVideoState_ = -1;
+    GLint uVideoTexelSize_ = -1;
 };
 
 } // namespace dsw

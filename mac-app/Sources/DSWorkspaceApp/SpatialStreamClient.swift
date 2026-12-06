@@ -316,6 +316,39 @@ final class SpatialStreamClient {
         sendControlPacket(pkt)
     }
 
+    func sendPanelRotate(
+        panelId: UInt8,
+        dYawRad: Float = 0,
+        dPitchRad: Float = 0,
+        dRollRad: Float = 0,
+        resetToAligned: Bool = false
+    ) {
+        let pkt = SpatialProtocol.rotatePacket(
+            panelId: panelId,
+            dYawRad: dYawRad,
+            dPitchRad: dPitchRad,
+            dRollRad: dRollRad,
+            resetToAligned: resetToAligned,
+            seq: nextSeq()
+        )
+        sendControlPacket(pkt)
+    }
+
+    func sendWorkspaceLayout(_ mode: SpatialProtocol.WorkspaceLayoutMode) {
+        let pkt = SpatialProtocol.workspaceLayoutPacket(mode: mode, seq: nextSeq())
+        sendControlPacket(pkt)
+    }
+
+    func sendRenderMode(_ mode: SpatialProtocol.RenderMode) {
+        let pkt = SpatialProtocol.setRenderModePacket(mode: mode, seq: nextSeq())
+        sendControlPacket(pkt)
+        // Glasses restart EGL/OpenXR cleanly (~0.4s); proactively reconnect shortly after so streams resume fast.
+        ctrlQueue.asyncAfter(deadline: .now() + 1.1) { [weak self] in
+            guard let self, self.autoReconnectEnabled, !self.isConnected else { return }
+            self.connectSync(glassesHost: self.lastHost, adbSerial: self.lastSerial, silentIfUnavailable: true)
+        }
+    }
+
     func sendVideoConfig(panelId: UInt8, isHevc: Bool, width: UInt16, height: UInt16, csdAnnexB: Data) {
         let pkt = SpatialProtocol.videoConfigPacket(
             panelId: panelId, isHevc: isHevc, width: width, height: height, csdAnnexB: csdAnnexB, seq: nextSeq()

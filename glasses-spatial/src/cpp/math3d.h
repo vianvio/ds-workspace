@@ -62,18 +62,31 @@ inline Vec3 rotateByQuat(const Quat& q, const Vec3& v) {
          + cross(u, v) * (2.0f * s);
 }
 
-inline Quat quatFromYawPitch(float yawRad, float pitchRad) {
+inline Quat quatFromYawPitchRoll(float yawRad, float pitchRad, float rollRad) {
     float hy = yawRad * 0.5f;
     float hp = pitchRad * 0.5f;
+    float hr = rollRad * 0.5f;
     float cy = std::cos(hy), sy = std::sin(hy);
     float cp = std::cos(hp), sp = std::sin(hp);
-    // q = qYaw * qPitch (apply pitch around local X, then yaw around world Y)
-    return {
+    float cr = std::cos(hr), sr = std::sin(hr);
+    // q = qYaw * qPitch * qRoll (intrinsic Z roll -> local X pitch -> world Y yaw)
+    Quat qYP{
         cy * sp,
         sy * cp,
         -sy * sp,
         cy * cp
     };
+    Quat qR{0.0f, 0.0f, sr, cr};
+    return {
+        qYP.w * qR.x + qYP.x * qR.w + qYP.y * qR.z - qYP.z * qR.y,
+        qYP.w * qR.y - qYP.x * qR.z + qYP.y * qR.w + qYP.z * qR.x,
+        qYP.w * qR.z + qYP.x * qR.y - qYP.y * qR.x + qYP.z * qR.w,
+        qYP.w * qR.w - qYP.x * qR.x - qYP.y * qR.y - qYP.z * qR.z
+    };
+}
+
+inline Quat quatFromYawPitch(float yawRad, float pitchRad) {
+    return quatFromYawPitchRoll(yawRad, pitchRad, 0.0f);
 }
 
 inline Quat quatFromAxisY(float angleRad) {

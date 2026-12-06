@@ -40,6 +40,40 @@ final class SpatialWorkspaceController {
         let isRemoteDesktop: Bool
     }
 
+    enum VirtualDisplayPreset: String, CaseIterable, Equatable {
+        case hidpi1440   // 1440x810 @ 2x Retina (2880x1620 backing -> supersampled 1920x1080 capture!)
+        case hidpi1600   // 1600x900 @ 2x Retina (3200x1800 backing -> supersampled 1920x1080 capture!)
+        case native1080p // 1920x1080 @ 1x native
+
+        var logicalSize: (Int, Int) {
+            switch self {
+            case .hidpi1440:   return (1440, 810)
+            case .hidpi1600:   return (1600, 900)
+            case .native1080p: return (1920, 1080)
+            }
+        }
+
+        var isHiDPI: Bool {
+            self != .native1080p
+        }
+
+        var menuTitle: String {
+            switch self {
+            case .hidpi1440:   return "1440×810 HiDPI（2× 视网膜超清大字 · 推荐）"
+            case .hidpi1600:   return "1600×900 HiDPI（2× 视网膜高信息量）"
+            case .native1080p: return "1920×1080 原生 1×（最大桌面空间）"
+            }
+        }
+
+        var shortBadge: String {
+            switch self {
+            case .hidpi1440:   return "1440×810 Retina"
+            case .hidpi1600:   return "1600×900 Retina"
+            case .native1080p: return "1920×1080"
+            }
+        }
+    }
+
     static let panelNames = ["主屏 (Panel 0 · 中)", "左屏 (Panel 1 · 左)", "右屏 (Panel 2 · 右)", "扩展屏 (Panel 3)"]
 
     let client = SpatialStreamClient()
@@ -54,6 +88,9 @@ final class SpatialWorkspaceController {
     private var virtualDisplays: [Int: DSWVirtualDisplayHandle] = [:]
     private(set) var lastTelemetry: SpatialProtocol.PongTelemetry?
     private(set) var activePanelId: UInt8 = 0
+    private(set) var virtualDisplayPreset: VirtualDisplayPreset = .hidpi1440
+    private(set) var renderMode: SpatialProtocol.RenderMode = .fullHD1080p
+    private(set) var layoutMode: SpatialProtocol.WorkspaceLayoutMode = .curvedArc
     var gazeFollowSelection: Bool = true
 
     private var pointerSyncTimer: Timer?
@@ -74,6 +111,8 @@ final class SpatialWorkspaceController {
         client.onTelemetry = { [weak self] pong in
             guard let self else { return }
             self.lastTelemetry = pong
+            self.renderMode = pong.renderMode
+            self.layoutMode = pong.isFlatWallLayout ? .flatWall : .curvedArc
             if self.gazeFollowSelection && pong.hoveredPanel >= 0 && pong.hoveredPanel < 4 {
                 self.activePanelId = UInt8(pong.hoveredPanel)
             }
@@ -133,21 +172,30 @@ final class SpatialWorkspaceController {
 
     // MARK: - Virtual Display & Window Assignment
 
-    /// Creates (if needed) a real headless macOS Virtual Display (`1920x1080 @ 60Hz`)
-    /// and starts live hardware H.264 streaming onto the chosen 6DoF spatial panel.
+    /// Creates (if needed) a real headless macOS Virtual Display using `virtualDisplayPreset`
+    /// (default: 1440x810 @ 2x Retina HiDPI captured at supersampled 1920x1080 @ 60Hz, 18Mbps)
+    /// and starts live hardware H.264 streaming onto the chosen spatial panel.
     func assignVirtualDisplay(to panelId: UInt8, virtualSlot: Int) {
         guard panelId < 4 else { return }
         let name = "DS Spatial #\(virtualSlot + 1)"
+        let (logicalW, logicalH) = virtualDisplayPreset.logicalSize
+        let wantHiDPI = virtualDisplayPreset.isHiDPI
 
         var handle = virtualDisplays[virtualSlot]
+        if let existing = handle,
+           (Int(existing.width) != logicalW || Int(existing.height) != logicalH || existing.hiDPI != wantHiDPI) {
+            existing.invalidate()
+            virtualDisplays.removeValue(forKey: virtualSlot)
+            handle = nil
+        }
         if handle == nil {
             handle = DSWVirtualDisplayHandle(
                 name: name,
                 serialNum: UInt32(101 + virtualSlot),
-                width: 1920,
-                height: 1080,
+                width: UInt(logicalW),
+                height: UInt(logicalH),
                 refreshRate: 60.0,
-                hiDPI: false
+                hiDPI: wantHiDPI
             )
             guard let created = handle, created.displayID != 0 else {
                 onToast?("创建 Mac 虚拟扩展屏失败")
@@ -248,7 +296,7 @@ final class SpatialWorkspaceController {
                     sourceFrame: win.frame
                 )
                 self.wirePipeline(pipe)
-                try await pipe.start(target: .window(win), fps: 60, bitrateMbps: 8.0)
+                try await pipe.start(target: .window(win), fps: 60, bitrateMbps: 18.0)
 
                 let aspect = Float(pipe.captureWidth) / Float(max(1, pipe.captureHeight))
                 await MainActor.run {
@@ -355,6 +403,69 @@ final class SpatialWorkspaceController {
         client.sendPanelTransform(panelId: target, dx: dx, dy: dy, dz: dz, scale: scale)
     }
 
+    func rotateActivePanel(
+        dYawDeg: Float = 0,
+        dPitchDeg: Float = 0,
+        dRollDeg: Float = 0,
+        resetToAligned: Bool = false
+    ) {
+        let target = targetPanelForManipulation()
+        let degToRad = Float.pi / 180.0
+        client.sendPanelRotate(
+            panelId: target,
+            dYawRad: dYawDeg * degToRad,
+            dPitchRad: dPitchDeg * degToRad,
+            dRollRad: dRollDeg * degToRad,
+            resetToAligned: resetToAligned
+        )
+    }
+
+    func alignWorkspace(_ mode: SpatialProtocol.WorkspaceLayoutMode) {
+        if mode != .alignCurrent {
+            layoutMode = mode
+        }
+        client.sendWorkspaceLayout(mode)
+        switch mode {
+        case .curvedArc:
+            onToast?("已一键对齐：弧形环绕（等高齐平）")
+        case .flatWall:
+            onToast?("已一键对齐：纯平面一字墙（完全平行）")
+        case .alignCurrent:
+            onToast?("已一键齐平全部空间窗口")
+        }
+        onPanelsUpdated?()
+    }
+
+    func setRenderMode(_ mode: SpatialProtocol.RenderMode) {
+        renderMode = mode
+        client.sendRenderMode(mode)
+        onToast?(mode == .fullHD1080p
+            ? "已切换：真 1080p 超清空间模式（1920×1080 满像素）"
+            : "已切换：OpenXR 6DoF 立体模式（支持走动视差 · 960×1080 半宽）")
+        onPanelsUpdated?()
+    }
+
+    func setVirtualDisplayPreset(_ preset: VirtualDisplayPreset) {
+        guard preset != virtualDisplayPreset else { return }
+        virtualDisplayPreset = preset
+        // Recreate any currently-active virtual display panels smoothly with the new Retina scaling
+        var activeAssignments: [(UInt8, Int)] = []
+        for (pid, src) in panelSources.enumerated() {
+            if case .virtualDisplay(let slot, _, _) = src {
+                activeAssignments.append((UInt8(pid), slot))
+                pipelines[UInt8(pid)]?.stop()
+                pipelines.removeValue(forKey: UInt8(pid))
+            }
+        }
+        for (_, vd) in virtualDisplays { vd.invalidate() }
+        virtualDisplays.removeAll()
+        onToast?("虚拟屏清晰度已切换为 \(preset.shortBadge)")
+        onPanelsUpdated?()
+        for (pid, slot) in activeAssignments {
+            assignVirtualDisplay(to: pid, virtualSlot: slot)
+        }
+    }
+
     /// Moves macOS cursor directly onto the Virtual Display or brings the RustDesk window
     /// to front for the currently-gazed (or active) 6DoF panel — enabling instant native
     /// Mac keyboard, Chinese IME, and 120Hz two-finger trackpad scroll!
@@ -405,17 +516,25 @@ final class SpatialWorkspaceController {
         }
 
         let bounds = CGDisplayBounds(scDisplay.displayID)
+        // Query real backing pixel dimensions (e.g. 2880x1620 for 1440x810 Retina HiDPI)
+        // so ScreenCaptureKit captures a supersampled 1920x1080 stream instead of logical points!
+        var capW = scDisplay.width
+        var capH = scDisplay.height
+        if let mode = CGDisplayCopyDisplayMode(scDisplay.displayID) {
+            capW = max(capW, mode.pixelWidth)
+            capH = max(capH, mode.pixelHeight)
+        }
         let pipe = SpatialCapturePipeline(
             panelId: panelId,
             displayName: label,
-            width: scDisplay.width,
-            height: scDisplay.height,
+            width: capW,
+            height: capH,
             sourceFrame: bounds
         )
         wirePipeline(pipe)
 
         do {
-            try await pipe.start(target: .display(scDisplay), fps: 60, bitrateMbps: 8.5)
+            try await pipe.start(target: .display(scDisplay), fps: 60, bitrateMbps: 18.0)
             let aspect = Float(pipe.captureWidth) / Float(max(1, pipe.captureHeight))
             await MainActor.run {
                 self.pipelines[panelId] = pipe

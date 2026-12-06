@@ -398,6 +398,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .moveDown:
                     self.spatialController.adjustActivePanel(dy: -0.16)
                     self.hud.show(title: "⬇️ 面板 #\(pid) 下移", subtitle: "-0.16m", accent: .systemCyan, duration: 0.6)
+                case .yawLeft:
+                    self.spatialController.rotateActivePanel(dYawDeg: +5.0)
+                    self.hud.show(title: "↺ 面板 #\(pid) 向左转", subtitle: "偏航 +5°", accent: .systemCyan, duration: 0.6)
+                case .yawRight:
+                    self.spatialController.rotateActivePanel(dYawDeg: -5.0)
+                    self.hud.show(title: "↻ 面板 #\(pid) 向右转", subtitle: "偏航 -5°", accent: .systemCyan, duration: 0.6)
+                case .pitchUp:
+                    self.spatialController.rotateActivePanel(dPitchDeg: +4.0)
+                    self.hud.show(title: "⤴️ 面板 #\(pid) 向上仰", subtitle: "俯仰 +4°", accent: .systemCyan, duration: 0.6)
+                case .pitchDown:
+                    self.spatialController.rotateActivePanel(dPitchDeg: -4.0)
+                    self.hud.show(title: "⤵️ 面板 #\(pid) 向下倾", subtitle: "俯仰 -4°", accent: .systemCyan, duration: 0.6)
+                case .rollCCW:
+                    self.spatialController.rotateActivePanel(dRollDeg: +2.0)
+                    self.hud.show(title: "🔄 面板 #\(pid) 逆时针微倾", subtitle: "横滚 +2°", accent: .systemCyan, duration: 0.6)
+                case .rollCW:
+                    self.spatialController.rotateActivePanel(dRollDeg: -2.0)
+                    self.hud.show(title: "🔄 面板 #\(pid) 顺时针微倾", subtitle: "横滚 -2°", accent: .systemCyan, duration: 0.6)
+                case .alignCurvedArc:
+                    self.spatialController.alignWorkspace(.curvedArc)
+                case .alignFlatWall:
+                    self.spatialController.alignWorkspace(.flatWall)
                 }
             }
             return true
@@ -708,9 +730,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quickDual.target = self
         spatialHubMenu.addItem(quickDual)
 
+        // One-click multi-panel alignment controls
+        let alignArc = NSMenuItem(
+            title: "\(spatialController.layoutMode == .curvedArc ? "● " : "○ ")🎯 一键对齐：弧形环绕（等高齐平 · ⌃⌥⌘0）",
+            action: #selector(onSpatialAlignCurvedArc),
+            keyEquivalent: ""
+        )
+        alignArc.target = self
+        spatialHubMenu.addItem(alignArc)
+
+        let alignFlat = NSMenuItem(
+            title: "\(spatialController.layoutMode == .flatWall ? "● " : "○ ")📏 一键对齐：纯平面一字墙（完全平行 · ⌃⌥⌘\\）",
+            action: #selector(onSpatialAlignFlatWall),
+            keyEquivalent: ""
+        )
+        alignFlat.target = self
+        spatialHubMenu.addItem(alignFlat)
+
+        spatialHubMenu.addItem(NSMenuItem.separator())
+
+        // Display clarity: Render mode + Retina virtual display presets
+        let renderMenu = NSMenu()
+        let fullHdItem = NSMenuItem(
+            title: "真 1080p 超清空间模式（1920×1080 满像素 · 零漂移推荐）",
+            action: #selector(onSelectRenderModeFullHD),
+            keyEquivalent: ""
+        )
+        fullHdItem.target = self
+        fullHdItem.state = (spatialController.renderMode == .fullHD1080p) ? .on : .off
+        renderMenu.addItem(fullHdItem)
+
+        let stereoItem = NSMenuItem(
+            title: "OpenXR 6DoF 立体模式（支持走动视差 · 硬件半宽 960×1080）",
+            action: #selector(onSelectRenderModeOpenXR6DoF),
+            keyEquivalent: ""
+        )
+        stereoItem.target = self
+        stereoItem.state = (spatialController.renderMode == .openXR6DoF3D) ? .on : .off
+        renderMenu.addItem(stereoItem)
+
+        renderMenu.addItem(NSMenuItem.separator())
+        for preset in SpatialWorkspaceController.VirtualDisplayPreset.allCases {
+            let pItem = NSMenuItem(
+                title: "虚拟屏清晰度：\(preset.menuTitle)",
+                action: #selector(onSelectVirtualDisplayPreset(_:)),
+                keyEquivalent: ""
+            )
+            pItem.target = self
+            pItem.representedObject = preset.rawValue
+            pItem.state = (spatialController.virtualDisplayPreset == preset) ? .on : .off
+            renderMenu.addItem(pItem)
+        }
+        let renderParent = NSMenuItem(
+            title: "✨ 清晰度与渲染模式（\(spatialController.renderMode == .fullHD1080p ? "真 1080p" : "6DoF 960p") · \(spatialController.virtualDisplayPreset.shortBadge)）",
+            action: nil,
+            keyEquivalent: ""
+        )
+        renderParent.submenu = renderMenu
+        spatialHubMenu.addItem(renderParent)
+
         spatialHubMenu.addItem(NSMenuItem.separator())
 
         // Per-panel source assignment submenus (Panel 0..3)
+        let vdBadge = spatialController.virtualDisplayPreset.shortBadge
         for panelIdx in 0..<4 {
             let src = spatialController.panelSources[panelIdx]
             let isSelected = (spatialController.activePanelId == UInt8(panelIdx))
@@ -718,12 +800,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let panelItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
-            let vd1 = NSMenuItem(title: "➕ 投射 Mac 虚拟扩展屏 #1 (1920×1080)", action: #selector(onAssignVirtualDisplay(_:)), keyEquivalent: "")
+            let vd1 = NSMenuItem(title: "➕ 投射 Mac 虚拟扩展屏 #1 (\(vdBadge))", action: #selector(onAssignVirtualDisplay(_:)), keyEquivalent: "")
             vd1.target = self
             vd1.representedObject = [panelIdx, 0]
             sub.addItem(vd1)
 
-            let vd2 = NSMenuItem(title: "➕ 投射 Mac 虚拟扩展屏 #2 (1920×1080)", action: #selector(onAssignVirtualDisplay(_:)), keyEquivalent: "")
+            let vd2 = NSMenuItem(title: "➕ 投射 Mac 虚拟扩展屏 #2 (\(vdBadge))", action: #selector(onAssignVirtualDisplay(_:)), keyEquivalent: "")
             vd2.target = self
             vd2.representedObject = [panelIdx, 1]
             sub.addItem(vd2)
@@ -768,7 +850,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         spatialHubMenu.addItem(NSMenuItem.separator())
 
-        // Spatial placement / Z-depth / continuous scaling controls
+        // Spatial placement / rotation / Z-depth / continuous scaling controls
         let adjustMenu = NSMenu()
         let adjustActions: [(String, Selector)] = [
             ("推远 Z 纵深 +0.25m (⌃⌥⌘[ 或 ⌃⌥⌘Q)", #selector(onSpatialPushFarther)),
@@ -785,7 +867,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             adjustMenu.addItem(item)
         }
-        let adjustParent = NSMenuItem(title: "📐 调节当前面板位置 / Z 纵深 / 缩放", action: nil, keyEquivalent: "")
+        adjustMenu.addItem(NSMenuItem.separator())
+        let rotateActions: [(String, Selector)] = [
+            ("↺ 向左转动角度 +5° (⌃⌥⌘J 或 ⌃⌥⌘,)", #selector(onSpatialYawLeft)),
+            ("↻ 向右转动角度 -5° (⌃⌥⌘L 或 ⌃⌥⌘.)", #selector(onSpatialYawRight)),
+            ("⤴️ 向上仰角 +4° (⌃⌥⌘I)", #selector(onSpatialPitchUp)),
+            ("⤵️ 向下倾角 -4° (⌃⌥⌘K)", #selector(onSpatialPitchDown)),
+            ("🔄 逆时针微调水平倾角 +2° (⌃⌥⌘U)", #selector(onSpatialRollCCW)),
+            ("🔄 顺时针微调水平倾角 -2° (⌃⌥⌘O)", #selector(onSpatialRollCW)),
+            ("⚖️ 重置当前屏角度归零（水平正对）", #selector(onSpatialResetAngle)),
+        ]
+        for (label, sel) in rotateActions {
+            let item = NSMenuItem(title: label, action: sel, keyEquivalent: "")
+            item.target = self
+            adjustMenu.addItem(item)
+        }
+        let adjustParent = NSMenuItem(title: "📐 调节当前面板位置 / 角度 / 缩放", action: nil, keyEquivalent: "")
         adjustParent.submenu = adjustMenu
         spatialHubMenu.addItem(adjustParent)
 
@@ -873,6 +970,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onSpatialMoveRight()   { spatialController.adjustActivePanel(dx: +0.20) }
     @objc private func onSpatialMoveUp()      { spatialController.adjustActivePanel(dy: +0.14) }
     @objc private func onSpatialMoveDown()    { spatialController.adjustActivePanel(dy: -0.14) }
+    @objc private func onSpatialYawLeft()     { spatialController.rotateActivePanel(dYawDeg: +5.0) }
+    @objc private func onSpatialYawRight()    { spatialController.rotateActivePanel(dYawDeg: -5.0) }
+    @objc private func onSpatialPitchUp()     { spatialController.rotateActivePanel(dPitchDeg: +4.0) }
+    @objc private func onSpatialPitchDown()   { spatialController.rotateActivePanel(dPitchDeg: -4.0) }
+    @objc private func onSpatialRollCCW()     { spatialController.rotateActivePanel(dRollDeg: +2.0) }
+    @objc private func onSpatialRollCW()      { spatialController.rotateActivePanel(dRollDeg: -2.0) }
+    @objc private func onSpatialResetAngle()  { spatialController.rotateActivePanel(resetToAligned: true) }
+    @objc private func onSpatialAlignCurvedArc() { spatialController.alignWorkspace(.curvedArc) }
+    @objc private func onSpatialAlignFlatWall()  { spatialController.alignWorkspace(.flatWall) }
+    @objc private func onSelectRenderModeFullHD()     { spatialController.setRenderMode(.fullHD1080p) }
+    @objc private func onSelectRenderModeOpenXR6DoF() { spatialController.setRenderMode(.openXR6DoF3D) }
+
+    @objc private func onSelectVirtualDisplayPreset(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = SpatialWorkspaceController.VirtualDisplayPreset(rawValue: raw) else { return }
+        spatialController.setVirtualDisplayPreset(preset)
+    }
 
     @objc private func onToggleGazeFollow() {
         spatialController.gazeFollowSelection.toggle()

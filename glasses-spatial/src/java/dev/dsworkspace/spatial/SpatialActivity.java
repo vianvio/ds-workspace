@@ -3,8 +3,12 @@ package dev.dsworkspace.spatial;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.ImageFormat;
+import android.graphics.PixelFormat;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -24,6 +28,8 @@ import android.util.Log;
 import android.util.Size;
 import android.view.KeyEvent;
 import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 
@@ -43,18 +49,24 @@ import java.util.concurrent.atomic.AtomicInteger;
  *    state, verifying whether the 16MP first-person camera can stream simultaneously with
  *    INMO's VIO 6DoF runtime (de-risking Phase 3 hand-gesture tracking).
  */
-public class SpatialActivity extends Activity {
+public class SpatialActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG_XR = "DSW_XR";
     private static final String TAG_DEC = "DSW_DEC";
     private static final String TAG_CAM = "DSW_CAM";
     private static final int MAX_PANELS = 4;
+    private static final String PREFS_NAME = "dsw_spatial_prefs";
+    private static final String PREF_RENDER_MODE = "render_mode";
+    // 0 = Native Full-HD 1920x1080 Binocular-Same Spatial (2x horizontal sharpness, default)
+    // 1 = OpenXR SixDof Stereo (960x1080 Half-SBS + VIO positional parallax)
+    private static final int RENDER_MODE_FULL_HD = 0;
+    private static final int RENDER_MODE_OPENXR_6DOF = 1;
 
     static {
         System.loadLibrary("openxr_loader");
         System.loadLibrary("dsw_spatial");
     }
 
-    private native void nativeStart(Context appContext);
+    private native void nativeStart(Context appContext, Surface surface, int renderMode);
     private native void nativeStop();
     private native void nativeRecenter();
     private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
@@ -64,51 +76,133 @@ public class SpatialActivity extends Activity {
     private HandlerThread cameraThread;
     private Handler cameraHandler;
 
+    private SurfaceView surfaceView;
+    private Surface activeSurface;
+    private boolean isResumed = false;
+    private boolean engineStarted = false;
+    private int renderMode = RENDER_MODE_FULL_HD;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         enterImmersiveMode();
+        getWindow().getDecorView().setBackgroundColor(Color.BLACK);
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        renderMode = prefs.getInt(PREF_RENDER_MODE, RENDER_MODE_FULL_HD);
+        applyIntentRenderMode(getIntent());
 
         for (int i = 0; i < MAX_PANELS; i++) {
             decoderSlots[i] = new PanelDecoderSlot(i);
         }
 
-        Log.i(TAG_XR, "SpatialActivity onCreate — ready for OpenXR SixDof lifecycle");
+        surfaceView = new SurfaceView(this);
+        surfaceView.setBackgroundColor(Color.TRANSPARENT);
+        SurfaceHolder holder = surfaceView.getHolder();
+        holder.setFormat(PixelFormat.RGBA_8888);
+        holder.addCallback(this);
+        setContentView(surfaceView);
+
+        Log.i(TAG_XR, "SpatialActivity onCreate — renderMode=" + renderMode
+                + (renderMode == RENDER_MODE_FULL_HD ? " (Full-HD 1920x1080)" : " (OpenXR 6DoF Stereo)"));
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        int prev = renderMode;
+        applyIntentRenderMode(intent);
+        if (renderMode != prev && isResumed) {
+            stopEngineCleanly();
+            startEngineIfReady();
+        }
+    }
+
+    private void applyIntentRenderMode(Intent intent) {
+        if (intent != null && intent.hasExtra("render_mode")) {
+            int req = intent.getIntExtra("render_mode", RENDER_MODE_FULL_HD);
+            renderMode = (req == RENDER_MODE_OPENXR_6DOF) ? RENDER_MODE_OPENXR_6DOF : RENDER_MODE_FULL_HD;
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(PREF_RENDER_MODE, renderMode).apply();
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        isResumed = true;
         enterImmersiveMode();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        Log.i(TAG_XR, "SpatialActivity onResume — starting native OpenXR SixDof engine");
-        nativeStart(getApplicationContext());
+        startEngineIfReady();
     }
 
     @Override
     protected void onPause() {
-        Log.i(TAG_XR, "SpatialActivity onPause — pausing native OpenXR engine cleanly");
+        isResumed = false;
+        Log.i(TAG_XR, "SpatialActivity onPause — pausing native engine cleanly");
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        nativeStop();
-        for (int i = 0; i < MAX_PANELS; i++) {
-            if (decoderSlots[i] != null) {
-                decoderSlots[i].releaseAll();
-            }
-        }
+        stopEngineCleanly();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         Log.i(TAG_XR, "SpatialActivity onDestroy — final cleanup");
-        nativeStop();
+        stopEngineCleanly();
+        stopCameraThread();
+        super.onDestroy();
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        activeSurface = holder.getSurface();
+        Log.i(TAG_XR, "SurfaceView created (valid=" + (activeSurface != null && activeSurface.isValid()) + ")");
+        startEngineIfReady();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        activeSurface = holder.getSurface();
+        Log.i(TAG_XR, "SurfaceView changed: " + width + "x" + height);
+        startEngineIfReady();
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        Log.i(TAG_XR, "SurfaceView destroyed");
+        if (renderMode == RENDER_MODE_FULL_HD) {
+            stopEngineCleanly();
+        }
+        activeSurface = null;
+    }
+
+    private void startEngineIfReady() {
+        if (!isResumed || engineStarted) return;
+        if (renderMode == RENDER_MODE_FULL_HD) {
+            if (activeSurface == null || !activeSurface.isValid()) {
+                Log.i(TAG_XR, "Full-HD 1080p waiting for SurfaceView creation...");
+                return;
+            }
+            engineStarted = true;
+            Log.i(TAG_XR, "Starting Native Full-HD 1920x1080 Spatial Engine");
+            nativeStart(getApplicationContext(), activeSurface, RENDER_MODE_FULL_HD);
+        } else {
+            engineStarted = true;
+            Log.i(TAG_XR, "Starting OpenXR SixDof Stereo Engine");
+            nativeStart(getApplicationContext(), null, RENDER_MODE_OPENXR_6DOF);
+        }
+    }
+
+    private void stopEngineCleanly() {
+        if (engineStarted) {
+            nativeStop();
+            engineStarted = false;
+        }
         for (int i = 0; i < MAX_PANELS; i++) {
             if (decoderSlots[i] != null) {
                 decoderSlots[i].releaseAll();
             }
         }
-        stopCameraThread();
-        super.onDestroy();
     }
 
     @Override
@@ -172,6 +266,19 @@ public class SpatialActivity extends Activity {
         if (panelId < 0 || panelId >= MAX_PANELS) return;
         boolean isKeyFrame = (frameFlags & 0x1) != 0;
         decoderSlots[panelId].decodeFrame(data, isKeyFrame);
+    }
+
+    /** Called from native engine when Mac requests switching between Full-HD 1080p (0) and OpenXR 6DoF Stereo (1). */
+    public void onNativeRequestRenderMode(int newMode) {
+        final int target = (newMode == RENDER_MODE_OPENXR_6DOF) ? RENDER_MODE_OPENXR_6DOF : RENDER_MODE_FULL_HD;
+        runOnUiThread(() -> {
+            if (target == renderMode && engineStarted) return;
+            Log.i(TAG_XR, "Switching renderMode: " + renderMode + " -> " + target);
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(PREF_RENDER_MODE, target).apply();
+            stopEngineCleanly();
+            renderMode = target;
+            startEngineIfReady();
+        });
     }
 
     /** Called from native OpenXR engine when glasses stay completely stationary vs worn. */

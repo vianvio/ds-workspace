@@ -69,4 +69,25 @@ final class SpatialProtocolTests: XCTestCase {
         ])
         XCTAssertEqual(annexB, expected)
     }
+
+    func testRotateLayoutAndRenderModePackets() {
+        let rot = SpatialProtocol.rotatePacket(
+            panelId: 1, dYawRad: 0.1, dPitchRad: -0.05, dRollRad: 0.02, resetToAligned: true, seq: 42
+        )
+        XCTAssertEqual(rot.count, 16 + 12)
+        XCTAssertEqual(rot[2], SpatialProtocol.MsgType.panelRotate.rawValue)
+        XCTAssertEqual(rot[3], 1)
+        XCTAssertEqual(rot[4], 1) // reset flag
+        XCTAssertEqual(rot[8], 12) // payloadLen
+
+        let layout = SpatialProtocol.workspaceLayoutPacket(mode: .flatWall, seq: 43)
+        XCTAssertEqual(layout.count, 16)
+        XCTAssertEqual(layout[2], SpatialProtocol.MsgType.workspaceLayout.rawValue)
+        XCTAssertEqual(layout[4], 1)
+
+        let mode = SpatialProtocol.setRenderModePacket(mode: .fullHD1080p, seq: 44)
+        XCTAssertEqual(mode.count, 16)
+        XCTAssertEqual(mode[2], SpatialProtocol.MsgType.setRenderMode.rawValue)
+        XCTAssertEqual(mode[4], 0)
+    }
 }

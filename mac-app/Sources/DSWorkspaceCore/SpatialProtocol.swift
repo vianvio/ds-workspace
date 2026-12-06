@@ -7,24 +7,47 @@ public enum SpatialProtocol {
     public static let headerSize: Int = 16
 
     public enum MsgType: UInt8 {
-        case ping           = 0x01
-        case pong           = 0x02
-        case panelRecenter  = 0x10
-        case panelTransform = 0x11
-        case panelState     = 0x12
-        case panelPointer   = 0x13
-        case videoConfig    = 0x20
-        case videoFrame     = 0x21
+        case ping            = 0x01
+        case pong            = 0x02
+        case panelRecenter   = 0x10
+        case panelTransform  = 0x11
+        case panelState      = 0x12
+        case panelPointer    = 0x13
+        case panelRotate     = 0x14
+        case workspaceLayout = 0x15
+        case setRenderMode   = 0x16
+        case videoConfig     = 0x20
+        case videoFrame      = 0x21
+    }
+
+    public enum WorkspaceLayoutMode: UInt32, Equatable {
+        case curvedArc   = 0
+        case flatWall    = 1
+        case alignCurrent = 2
+    }
+
+    public enum RenderMode: UInt32, Equatable {
+        case fullHD1080p    = 0 // Native 1920x1080 binocular-same (2x horizontal sharpness)
+        case openXR6DoF3D   = 1 // OpenXR SixDof stereo (960x1080 half-SBS + VIO parallax)
     }
 
     public struct PongTelemetry: Equatable {
         public let seq: UInt32
+        public let flags: UInt32
         public let hoveredPanel: Int32
         public let headX: Float
         public let headY: Float
         public let headZ: Float
         public let yawRad: Float
         public let pitchRad: Float
+
+        public var renderMode: RenderMode {
+            (flags & 0x1) != 0 ? .openXR6DoF3D : .fullHD1080p
+        }
+
+        public var isFlatWallLayout: Bool {
+            (flags & 0x2) != 0
+        }
     }
 
     public static func pack(
@@ -101,6 +124,35 @@ public enum SpatialProtocol {
         return pack(type: .panelPointer, panelId: panelId, seq: seq, payload: payload)
     }
 
+    public static func rotatePacket(
+        panelId: UInt8,
+        dYawRad: Float = 0,
+        dPitchRad: Float = 0,
+        dRollRad: Float = 0,
+        resetToAligned: Bool = false,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 12)
+        appendLE(&payload, dYawRad.bitPattern)
+        appendLE(&payload, dPitchRad.bitPattern)
+        appendLE(&payload, dRollRad.bitPattern)
+        return pack(
+            type: .panelRotate,
+            panelId: panelId,
+            flags: resetToAligned ? 1 : 0,
+            seq: seq,
+            payload: payload
+        )
+    }
+
+    public static func workspaceLayoutPacket(mode: WorkspaceLayoutMode, seq: UInt32 = 0) -> Data {
+        pack(type: .workspaceLayout, panelId: 0, flags: mode.rawValue, seq: seq)
+    }
+
+    public static func setRenderModePacket(mode: RenderMode, seq: UInt32 = 0) -> Data {
+        pack(type: .setRenderMode, panelId: 0, flags: mode.rawValue, seq: seq)
+    }
+
     public static func videoConfigPacket(
         panelId: UInt8,
         isHevc: Bool,
@@ -141,6 +193,7 @@ public enum SpatialProtocol {
         guard header.count >= headerSize, payload.count >= 24 else { return nil }
         let m = readUInt16LE(header, offset: 0)
         guard m == magic, header[2] == MsgType.pong.rawValue else { return nil }
+        let flags = readUInt32LE(header, offset: 4)
         let seq = readUInt32LE(header, offset: 12)
         let hovered = Int32(bitPattern: readUInt32LE(payload, offset: 0))
         let hx = Float(bitPattern: readUInt32LE(payload, offset: 4))
@@ -150,6 +203,7 @@ public enum SpatialProtocol {
         let pitch = Float(bitPattern: readUInt32LE(payload, offset: 20))
         return PongTelemetry(
             seq: seq,
+            flags: flags,
             hoveredPanel: hovered,
             headX: hx,
             headY: hy,

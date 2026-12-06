@@ -59,7 +59,7 @@ final class SpatialCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         return (outW, outH)
     }
 
-    func start(target: Target, fps: Int = 60, bitrateMbps: Double = 8.0) async throws {
+    func start(target: Target, fps: Int = 60, bitrateMbps: Double = 18.0) async throws {
         stop()
         isStopped = false
 
@@ -77,6 +77,7 @@ final class SpatialCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.width = captureWidth
         cfg.height = captureHeight
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(15, fps)))
         cfg.showsCursor = true
         cfg.queueDepth = 3
@@ -141,10 +142,13 @@ final class SpatialCapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate {
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps))
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
-        let bytesPerSec = max(250_000, bitrateBps / 8)
-        let dataRateLimits: [NSNumber] = [NSNumber(value: bytesPerSec * 2), NSNumber(value: 1)]
+        let bytesPerSec = max(400_000, bitrateBps / 8)
+        let dataRateLimits: [NSNumber] = [NSNumber(value: Int(Double(bytesPerSec) * 2.5)), NSNumber(value: 1)]
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
 
         VTCompressionSessionPrepareToEncodeFrames(vt)

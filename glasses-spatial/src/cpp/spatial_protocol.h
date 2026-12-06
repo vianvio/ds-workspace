@@ -22,14 +22,17 @@ constexpr uint32_t kSpatialHeaderSize = 16;
 constexpr uint32_t kSpatialMaxPayload = 4 * 1024 * 1024;
 
 enum SpatialMsgType : uint8_t {
-    MSG_PING            = 0x01,
-    MSG_PONG            = 0x02, // payload: int32 hoveredPanelId, float headX, headY, headZ, yaw, pitch
-    MSG_PANEL_RECENTER  = 0x10, // recenter all panels cleanly in front of current 6DoF head pose
-    MSG_PANEL_TRANSFORM = 0x11, // payload: float dxRight, float dyUp, float dzDepth, float scaleFactor
-    MSG_PANEL_STATE     = 0x12, // payload: uint8 visible, uint8 selected, uint16 reserved, float aspect
-    MSG_PANEL_POINTER   = 0x13, // payload: float u, float v
-    MSG_VIDEO_CONFIG    = 0x20, // flags: codec (0=H264, 1=HEVC); payload: uint16 width, uint16 height + csd bytes
-    MSG_VIDEO_FRAME     = 0x21, // flags: bit0=keyframe; payload: raw Annex-B H.264/HEVC access unit
+    MSG_PING             = 0x01,
+    MSG_PONG             = 0x02, // flags: bit0=renderMode(0=FullHD,1=OpenXR6DoF), bit1=layout(0=Arc,1=Flat); payload: int32 hoveredPanel, 6 floats
+    MSG_PANEL_RECENTER   = 0x10, // recenter all panels cleanly in front of current head pose
+    MSG_PANEL_TRANSFORM  = 0x11, // payload: float dxRight, float dyUp, float dzDepth, float scaleFactor
+    MSG_PANEL_STATE      = 0x12, // payload: uint8 visible, uint8 selected, uint16 reserved, float aspect
+    MSG_PANEL_POINTER    = 0x13, // payload: float u, float v
+    MSG_PANEL_ROTATE     = 0x14, // flags: bit0=resetToAligned; payload: float dYawRad, float dPitchRad, float dRollRad
+    MSG_WORKSPACE_LAYOUT = 0x15, // flags: 0=CurvedArcAlign, 1=FlatWallAlign, 2=AlignCurrentLayout
+    MSG_SET_RENDER_MODE  = 0x16, // flags: 0=Native Full-HD 1920x1080 Spatial, 1=OpenXR 6DoF Stereo (960x1080)
+    MSG_VIDEO_CONFIG     = 0x20, // flags: codec (0=H264, 1=HEVC); payload: uint16 width, uint16 height + csd bytes
+    MSG_VIDEO_FRAME      = 0x21, // flags: bit0=keyframe; payload: raw Annex-B H.264/HEVC access unit
 };
 
 } // namespace dsw

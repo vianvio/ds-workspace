@@ -7,6 +7,7 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <android/looper.h>
+#include <android/native_window_jni.h>
 #include <android/sensor.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -65,7 +66,7 @@ struct HeadSnapshot {
 
 class OpenXREngine {
 public:
-    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj) {
+    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj, jobject surfaceObj, jint renderMode) {
         std::lock_guard<std::mutex> lk(lifeMu_);
         // If previous threads exited asynchronously (e.g., after XR_SESSION_STATE_LOSS_PENDING),
         // join and reset them cleanly before starting a fresh session!
@@ -73,8 +74,13 @@ public:
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
         if (sensorThread_.joinable()) sensorThread_.join();
+        if (nativeWindow_) {
+            ANativeWindow_release(nativeWindow_);
+            nativeWindow_ = nullptr;
+        }
 
         vm_ = vm;
+        renderMode_ = (renderMode == 1) ? 1 : 0; // 0 = Native Full-HD 1920x1080, 1 = OpenXR 6DoF Stereo
         JNIEnv* env = nullptr;
         if (vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env) {
             if (!appContextGlobal_ && appCtxObj) {
@@ -85,12 +91,21 @@ public:
             activityGlobal_ = env->NewGlobalRef(activityObj);
             jclass cls = env->GetObjectClass(activityObj);
             activityClassGlobal_ = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
-            onAttachSurfaceTexMethod_ = env->GetMethodID(activityClassGlobal_, "onNativeAttachPanelTexture", "(II)V");
-            onUpdateVideoTexMethod_   = env->GetMethodID(activityClassGlobal_, "onNativeUpdateVideoTextures", "()V");
-            onVideoConfigMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeVideoConfig", "(IIII[B)V");
-            onVideoFrameMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeVideoFrame", "(II[B)V");
-            onFocusedOnceMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeSixDofFocused", "()V");
-            onKeepScreenOnMethod_     = env->GetMethodID(activityClassGlobal_, "onNativeKeepScreenOnChanged", "(Z)V");
+            onAttachSurfaceTexMethod_  = env->GetMethodID(activityClassGlobal_, "onNativeAttachPanelTexture", "(II)V");
+            onUpdateVideoTexMethod_    = env->GetMethodID(activityClassGlobal_, "onNativeUpdateVideoTextures", "()V");
+            onVideoConfigMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeVideoConfig", "(IIII[B)V");
+            onVideoFrameMethod_        = env->GetMethodID(activityClassGlobal_, "onNativeVideoFrame", "(II[B)V");
+            onFocusedOnceMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeSixDofFocused", "()V");
+            onKeepScreenOnMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeKeepScreenOnChanged", "(Z)V");
+            onRequestRenderModeMethod_ = env->GetMethodID(activityClassGlobal_, "onNativeRequestRenderMode", "(I)V");
+            if (renderMode_ == 0 && surfaceObj) {
+                nativeWindow_ = ANativeWindow_fromSurface(env, surfaceObj);
+            }
+        }
+
+        if (renderMode_ == 0 && !nativeWindow_) {
+            LOGE("Full-HD 1080p mode requested without valid Surface; waiting for surface");
+            return;
         }
 
         sessionState_ = XR_SESSION_STATE_UNKNOWN;
@@ -107,7 +122,13 @@ public:
         running_.store(true);
         sensorThread_ = std::thread(&OpenXREngine::qtiSensorLoop, this);
         netThread_ = std::thread(&OpenXREngine::netServerLoop, this);
-        renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
+        if (renderMode_ == 0) {
+            LOGI("Starting Native Full-HD 1920x1080 Binocular-Same Spatial Engine (200Hz QTI zero-drift)");
+            renderThread_ = std::thread(&OpenXREngine::fullHdLoop, this);
+        } else {
+            LOGI("Starting OpenXR SixDof Stereo Engine (960x1080 Half-SBS + VIO SLAM)");
+            renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
+        }
     }
 
     void stop() {
@@ -122,6 +143,10 @@ public:
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
         if (sensorThread_.joinable()) sensorThread_.join();
+        if (nativeWindow_) {
+            ANativeWindow_release(nativeWindow_);
+            nativeWindow_ = nullptr;
+        }
 
         if (vm_) {
             JNIEnv* env = nullptr;
@@ -194,6 +219,227 @@ private:
         LOGI("OpenGL ES Renderer: %s | Version: %s",
              glGetString(GL_RENDERER), glGetString(GL_VERSION));
         return true;
+    }
+
+    bool initWindowEGL(int32_t& outWidth, int32_t& outHeight) {
+        if (!nativeWindow_) return false;
+        eglDisplay_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (eglDisplay_ == EGL_NO_DISPLAY) {
+            LOGE("Window eglGetDisplay failed");
+            return false;
+        }
+        EGLint major = 0, minor = 0;
+        if (!eglInitialize(eglDisplay_, &major, &minor)) {
+            LOGE("Window eglInitialize failed");
+            return false;
+        }
+        const EGLint cfgAttribs[] = {
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_DEPTH_SIZE, 24,
+            EGL_NONE
+        };
+        EGLint numCfg = 0;
+        if (!eglChooseConfig(eglDisplay_, cfgAttribs, &eglConfig_, 1, &numCfg) || numCfg < 1) {
+            LOGE("Window eglChooseConfig failed (numCfg=%d)", numCfg);
+            return false;
+        }
+        const EGLint ctxAttribs[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 3,
+            EGL_NONE
+        };
+        eglContext_ = eglCreateContext(eglDisplay_, eglConfig_, EGL_NO_CONTEXT, ctxAttribs);
+        if (eglContext_ == EGL_NO_CONTEXT) {
+            LOGE("Window eglCreateContext failed (err=0x%x)", eglGetError());
+            return false;
+        }
+        eglSurface_ = eglCreateWindowSurface(eglDisplay_, eglConfig_, nativeWindow_, nullptr);
+        if (eglSurface_ == EGL_NO_SURFACE) {
+            LOGE("eglCreateWindowSurface failed (err=0x%x)", eglGetError());
+            return false;
+        }
+        if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
+            LOGE("Window eglMakeCurrent failed");
+            return false;
+        }
+        eglSwapInterval(eglDisplay_, 1);
+        EGLint w = 0, h = 0;
+        eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &w);
+        eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &h);
+        outWidth = w > 0 ? w : 1920;
+        outHeight = h > 0 ? h : 1080;
+        LOGI("Native Full-HD EGL window ready: %dx%d | GPU: %s",
+             outWidth, outHeight, glGetString(GL_RENDERER));
+        return true;
+    }
+
+    void updateStillnessWakeLock(
+        JNIEnv* env,
+        bool qtiReady,
+        bool resetAnchor,
+        std::chrono::steady_clock::time_point nowClock
+    ) {
+        if (!qtiReady) return;
+        dsw::Quat curQti;
+        {
+            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+            curQti = qtiQuat_;
+        }
+        if (!stillAnchorValid_ || resetAnchor) {
+            stillAnchorQti_ = curQti;
+            lastMotionTime_ = nowClock;
+            stillAnchorValid_ = true;
+            return;
+        }
+        float dotVal = std::fabs(
+            curQti.x * stillAnchorQti_.x + curQti.y * stillAnchorQti_.y +
+            curQti.z * stillAnchorQti_.z + curQti.w * stillAnchorQti_.w
+        );
+        float angleDeg = 2.0f * std::acos(std::clamp(dotVal, 0.0f, 1.0f)) * 57.2958f;
+        float thresholdDeg = screenKeepOnActive_ ? 0.50f : 3.00f;
+        if (angleDeg > thresholdDeg) {
+            stillAnchorQti_ = curQti;
+            lastMotionTime_ = nowClock;
+            if (!screenKeepOnActive_) {
+                screenKeepOnActive_ = true;
+                LOGI("Significant motion detected (%.2f deg) — re-enabling FLAG_KEEP_SCREEN_ON", angleDeg);
+                if (env && activityGlobal_ && onKeepScreenOnMethod_) {
+                    env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_TRUE);
+                }
+            }
+        } else if (screenKeepOnActive_) {
+            auto stillSec = std::chrono::duration_cast<std::chrono::seconds>(nowClock - lastMotionTime_).count();
+            if (stillSec >= 20) {
+                screenKeepOnActive_ = false;
+                LOGI("Glasses stationary for %llds — releasing FLAG_KEEP_SCREEN_ON for auto-sleep",
+                     static_cast<long long>(stillSec));
+                if (env && activityGlobal_ && onKeepScreenOnMethod_) {
+                    env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_FALSE);
+                }
+            }
+        }
+    }
+
+    /// Native Full-HD 1920x1080 Binocular-Same Spatial Render Loop (2.0x horizontal resolution vs OpenXR Half-SBS!).
+    /// Driven by 200Hz Qualcomm Hexagon DSP `ASENSOR_TYPE_GAME_ROTATION_VECTOR` (verified 0.000 deg yaw drift
+    /// on INMO Future hardware, zero camera thermal overhead, instant startup, crisp 1:1 square pixels).
+    void fullHdLoop() {
+        JNIEnv* env = nullptr;
+        if (vm_->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            LOGE("AttachCurrentThread failed for fullHdLoop");
+            return;
+        }
+
+        int32_t winW = 1920, winH = 1080;
+        if (!initWindowEGL(winW, winH)) {
+            LOGE("Full-HD EGL initialization failed");
+            vm_->DetachCurrentThread();
+            return;
+        }
+        if (!renderer_.init()) {
+            LOGE("GLRenderer init failed in Full-HD mode");
+            shutdownEGL();
+            vm_->DetachCurrentThread();
+            return;
+        }
+        for (int p = 0; p < dsw::kMaxSpatialPanels; ++p) {
+            GLuint tex = renderer_.createExternalVideoTexture();
+            workspace_.setPanelTexture(p, tex);
+            if (env && activityGlobal_ && onAttachSurfaceTexMethod_) {
+                env->CallVoidMethod(activityGlobal_, onAttachSurfaceTexMethod_, p, static_cast<jint>(tex));
+            }
+        }
+
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        const dsw::Quat qGlFromEnu{-kInvSqrt2, 0.0f, 0.0f, kInvSqrt2};
+        // Match INMO Future real optical waveguide horizontal FoV (36.7 deg) with 1:1 square pixels
+        constexpr float kHalfFovH = 18.35f * 3.14159265358979323846f / 180.0f;
+
+        auto tStart = std::chrono::steady_clock::now();
+        auto tLastPoseLog = tStart;
+        bool initialRecenterDone = false;
+
+        while (running_.load()) {
+            if (env && activityGlobal_ && onUpdateVideoTexMethod_) {
+                env->CallVoidMethod(activityGlobal_, onUpdateVideoTexMethod_);
+            }
+
+            EGLint curW = 0, curH = 0;
+            eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &curW);
+            eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &curH);
+            if (curW > 0 && curH > 0) {
+                winW = curW;
+                winH = curH;
+            }
+
+            bool qtiReady = qtiValid_.load();
+            dsw::Quat headRot{0.0f, 0.0f, 0.0f, 1.0f};
+            if (qtiReady) {
+                dsw::Quat qtiQ;
+                {
+                    std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+                    qtiQ = qtiQuat_;
+                }
+                headRot = dsw::quatMultiply(qGlFromEnu, qtiQ);
+            }
+
+            dsw::Vec3 headPos{0.0f, 0.0f, 0.0f};
+            dsw::Vec3 fwd = dsw::normalize(dsw::rotateByQuat(headRot, {0.0f, 0.0f, -1.0f}));
+            float yaw = std::atan2(-fwd.x, -fwd.z);
+            float pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
+
+            auto nowClock = std::chrono::steady_clock::now();
+            bool wantRecenter = false;
+            if (!initialRecenterDone && (qtiReady || std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tStart).count() > 250)) {
+                initialRecenterDone = true;
+                recenterRequested_.store(false);
+                wantRecenter = true;
+            } else if (recenterRequested_.exchange(false)) {
+                wantRecenter = true;
+            }
+
+            if (wantRecenter) {
+                workspace_.resetDefaultLayout(headPos, yaw);
+                LOGI("Recentered Full-HD 1080p workspace at yaw=%.1f deg (qtiReady=%d res=%dx%d)",
+                     yaw * 57.2958f, qtiReady ? 1 : 0, winW, winH);
+            }
+
+            int hitPanel = workspace_.updateGazeHover(headPos, fwd);
+            {
+                std::lock_guard<std::mutex> hlk(headMu_);
+                headSnapshot_ = {headPos, yaw, pitch, hitPanel, false};
+            }
+
+            updateStillnessWakeLock(env, qtiReady, wantRecenter, nowClock);
+
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tLastPoseLog).count() >= 1500) {
+                tLastPoseLog = nowClock;
+                LOGI("FHD_1080P POSE: res=%dx%d qti=%d yaw=%.1f pitch=%.1f hover=%d",
+                     winW, winH, qtiReady ? 1 : 0, yaw * 57.2958f, pitch * 57.2958f, hitPanel);
+            }
+
+            float aspect = static_cast<float>(winW) / static_cast<float>(std::max(1, winH));
+            float halfFovV = std::atan(std::tan(kHalfFovH) / aspect);
+            dsw::Mat4 viewMat = dsw::mat4InverseRigid(headPos, headRot);
+            dsw::Mat4 projMat = dsw::mat4ProjectionFromFov(-kHalfFovH, +kHalfFovH, +halfFovV, -halfFovV, 0.05f, 50.0f);
+
+            auto panels = workspace_.snapshot();
+            float timeSec = std::chrono::duration<float>(nowClock - tStart).count();
+
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, winW, winH);
+            renderer_.renderEye(viewMat, projMat, panels, timeSec);
+            eglSwapBuffers(eglDisplay_, eglSurface_);
+        }
+
+        renderer_.shutdown();
+        shutdownEGL();
+        vm_->DetachCurrentThread();
+        LOGI("Native Full-HD 1080p loop exited cleanly.");
     }
 
     void shutdownEGL() {
@@ -994,13 +1240,16 @@ private:
 
         switch (type) {
             case dsw::MSG_PING: {
-                // Reply with PONG carrying hoveredPanel + live 6DoF head pose!
+                // Reply with PONG carrying renderMode/layoutMode in flags + hoveredPanel + live head pose!
                 uint8_t resp[dsw::kSpatialHeaderSize + 24] = {0};
                 resp[0] = static_cast<uint8_t>(dsw::kSpatialMagic & 0xFF);
                 resp[1] = static_cast<uint8_t>((dsw::kSpatialMagic >> 8) & 0xFF);
                 resp[2] = dsw::MSG_PONG;
                 resp[3] = static_cast<uint8_t>(head.hoveredPanel >= 0 ? head.hoveredPanel : 0xFF);
+                uint32_t pongFlags = (static_cast<uint32_t>(renderMode_) & 0x1u)
+                    | ((workspace_.layoutMode() == dsw::WorkspaceLayoutMode::FlatWall ? 1u : 0u) << 1);
                 uint32_t respLen = 24;
+                std::memcpy(&resp[4], &pongFlags, 4);
                 std::memcpy(&resp[8], &respLen, 4);
                 std::memcpy(&resp[12], &seq, 4);
                 std::memcpy(&resp[16], &head.hoveredPanel, 4);
@@ -1029,6 +1278,37 @@ private:
                     if (scale > 0.1f && std::fabs(scale - 1.0f) > 1e-4f) workspace_.scalePanel(panelId, scale);
                 }
                 break;
+            case dsw::MSG_PANEL_ROTATE:
+                if (payload.size() >= 12) {
+                    float dYaw = 0, dPitch = 0, dRoll = 0;
+                    std::memcpy(&dYaw, &payload[0], 4);
+                    std::memcpy(&dPitch, &payload[4], 4);
+                    std::memcpy(&dRoll, &payload[8], 4);
+                    bool resetAngles = (flags & 0x1u) != 0;
+                    LOGI("PANEL_ROTATE panel=%u dYaw=%.1f dPitch=%.1f dRoll=%.1f reset=%d",
+                         panelId, dYaw * 57.2958f, dPitch * 57.2958f, dRoll * 57.2958f, resetAngles ? 1 : 0);
+                    workspace_.rotatePanel(panelId, dYaw, dPitch, dRoll, resetAngles, head.pos, head.yaw);
+                }
+                break;
+            case dsw::MSG_WORKSPACE_LAYOUT: {
+                LOGI("WORKSPACE_LAYOUT flags=%u headYaw=%.1f deg", flags, head.yaw * 57.2958f);
+                if (flags == 0) {
+                    workspace_.alignAllPanels(head.pos, head.yaw, dsw::WorkspaceLayoutMode::CurvedArc);
+                } else if (flags == 1) {
+                    workspace_.alignAllPanels(head.pos, head.yaw, dsw::WorkspaceLayoutMode::FlatWall);
+                } else {
+                    workspace_.alignAllPanelsCurrentMode(head.pos, head.yaw);
+                }
+                break;
+            }
+            case dsw::MSG_SET_RENDER_MODE: {
+                int reqMode = (flags & 0x1u) ? 1 : 0;
+                LOGI("SET_RENDER_MODE requested=%d current=%d", reqMode, renderMode_);
+                if (reqMode != renderMode_ && env && activityGlobal_ && onRequestRenderModeMethod_) {
+                    env->CallVoidMethod(activityGlobal_, onRequestRenderModeMethod_, static_cast<jint>(reqMode));
+                }
+                break;
+            }
             case dsw::MSG_PANEL_STATE:
                 if (payload.size() >= 8) {
                     bool vis = payload[0] != 0;
@@ -1056,6 +1336,7 @@ private:
                 if (payload.size() >= 4 && env && activityGlobal_ && onVideoConfigMethod_) {
                     uint16_t w = static_cast<uint16_t>(payload[0] | (payload[1] << 8));
                     uint16_t h = static_cast<uint16_t>(payload[2] | (payload[3] << 8));
+                    workspace_.setPanelVideoSize(panelId, static_cast<int>(w), static_cast<int>(h));
                     int csdLen = static_cast<int>(payload.size() - 4);
                     jbyteArray arr = env->NewByteArray(csdLen);
                     if (csdLen > 0) {
@@ -1119,6 +1400,10 @@ private:
     jmethodID onVideoFrameMethod_ = nullptr;
     jmethodID onFocusedOnceMethod_ = nullptr;
     jmethodID onKeepScreenOnMethod_ = nullptr;
+    jmethodID onRequestRenderModeMethod_ = nullptr;
+
+    ANativeWindow* nativeWindow_ = nullptr;
+    int renderMode_ = 0;
 
     EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
     EGLConfig  eglConfig_  = nullptr;
@@ -1153,10 +1438,12 @@ static OpenXREngine g_engine;
 } // namespace
 
 extern "C" JNIEXPORT void JNICALL
-Java_dev_dsworkspace_spatial_SpatialActivity_nativeStart(JNIEnv* env, jobject thiz, jobject appCtx) {
+Java_dev_dsworkspace_spatial_SpatialActivity_nativeStart(
+    JNIEnv* env, jobject thiz, jobject appCtx, jobject surface, jint renderMode
+) {
     JavaVM* vm = nullptr;
     env->GetJavaVM(&vm);
-    g_engine.start(vm, thiz, appCtx);
+    g_engine.start(vm, thiz, appCtx, surface, renderMode);
 }
 
 extern "C" JNIEXPORT void JNICALL

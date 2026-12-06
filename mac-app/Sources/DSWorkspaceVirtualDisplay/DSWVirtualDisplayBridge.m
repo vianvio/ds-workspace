@@ -94,15 +94,13 @@
         return nil;
     }
 
+    // When hiDPI == YES, supplying the logical point mode (width x height) alongside
+    // maxPixels = (width*2, height*2) and settings.hiDPI = 1 makes macOS WindowServer
+    // activate true 2x Retina rendering (crisp HiDPI typography & UI scaling).
     NSMutableArray *modes = [NSMutableArray array];
     [modes addObject:[[modeCls alloc] initWithWidth:(unsigned int)width
                                              height:(unsigned int)height
                                         refreshRate:refreshRate]];
-    if (hiDPI) {
-        [modes addObject:[[modeCls alloc] initWithWidth:(unsigned int)(width * 2)
-                                                 height:(unsigned int)(height * 2)
-                                            refreshRate:refreshRate]];
-    }
 
     CGVirtualDisplaySettings *settings = [[settingsCls alloc] init];
     settings.hiDPI = hiDPI ? 1 : 0;

@@ -36,6 +36,14 @@ final class InputCaptureEngine {
         case moveRight
         case moveUp
         case moveDown
+        case yawLeft
+        case yawRight
+        case pitchUp
+        case pitchDown
+        case rollCCW
+        case rollCW
+        case alignCurvedArc
+        case alignFlatWall
     }
 
     var onCaptureChanged: ((Bool) -> Void)?
@@ -307,6 +315,14 @@ final class InputCaptureEngine {
                 case 124, 2:  action = .moveRight       // Right Arrow or D
                 case 126, 13: action = .moveUp          // Up Arrow or W
                 case 125, 1:  action = .moveDown        // Down Arrow or S
+                case 38, 43:  action = .yawLeft         // J or ,
+                case 37, 47:  action = .yawRight        // L or .
+                case 34:      action = .pitchUp         // I
+                case 40:      action = .pitchDown       // K
+                case 32:      action = .rollCCW         // U
+                case 31:      action = .rollCW          // O
+                case 29:      action = .alignCurvedArc  // 0
+                case 42:      action = .alignFlatWall   // \
                 default:      action = nil
                 }
                 if let action, handler(action) {
