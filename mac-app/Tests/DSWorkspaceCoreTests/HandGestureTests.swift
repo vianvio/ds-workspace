@@ -24,30 +24,26 @@ final class HandGestureTests: XCTestCase {
     func testPinchHysteresisAndPureXYDrag() {
         let sm = HandGestureStateMachine()
 
-        // Frames 1..2: require 3 consecutive deliberate pinch frames before locking
-        let r1 = sm.step(hands: [makeHand(x: 0.50, y: 0.50, scale: 0.16, pinchRatio: 0.24)], timestamp: 0.00, preferredPanelId: 2)
+        // Frame 1: requires 2 consecutive deliberate pinch frames before locking
+        let r1 = sm.step(hands: [makeHand(x: 0.50, y: 0.50, scale: 0.16, pinchRatio: 0.18)], timestamp: 0.00, preferredPanelId: 2)
         XCTAssertTrue(r1.actions.isEmpty)
         XCTAssertEqual(r1.overlay.gesture, .hover)
 
-        let r2 = sm.step(hands: [makeHand(x: 0.50, y: 0.50, scale: 0.16, pinchRatio: 0.24)], timestamp: 0.04, preferredPanelId: 2)
-        XCTAssertTrue(r2.actions.isEmpty)
-        XCTAssertEqual(r2.overlay.gesture, .hover)
+        // Frame 2: engages pinch drag cleanly on panel 2
+        let r2 = sm.step(hands: [makeHand(x: 0.50, y: 0.50, scale: 0.16, pinchRatio: 0.18)], timestamp: 0.035, preferredPanelId: 2)
+        XCTAssertTrue(r2.actions.isEmpty) // anchor initialized
+        XCTAssertEqual(r2.overlay.gesture, .pinchDrag)
+        XCTAssertEqual(r2.overlay.targetPanel, 2)
+        XCTAssertEqual(r2.overlay.hand0Pinch, 1.0, accuracy: 1e-4)
 
-        // Frame 3: engages pinch drag cleanly on panel 2
-        let r3 = sm.step(hands: [makeHand(x: 0.50, y: 0.50, scale: 0.16, pinchRatio: 0.24)], timestamp: 0.08, preferredPanelId: 2)
-        XCTAssertTrue(r3.actions.isEmpty) // anchor initialized
-        XCTAssertEqual(r3.overlay.gesture, .pinchDrag)
-        XCTAssertEqual(r3.overlay.targetPanel, 2)
-        XCTAssertEqual(r3.overlay.hand0Pinch, 1.0, accuracy: 1e-4)
-
-        // Frame 4: pinchRatio rises to 0.42 (inside hysteresis band 0.29..0.48) -> MUST stay locked!
+        // Frame 3: pinchRatio rises to 0.38 (inside hysteresis band 0.26..0.44) -> MUST stay locked!
         // Hand moves right (+0.08) and up (+0.05) AND foreshortens palmScale (0.16 -> 0.11):
         // preferredPanelId switches to 0 but locked panel MUST stay 2, and dz MUST be strictly 0!
-        let r4 = sm.step(hands: [makeHand(x: 0.58, y: 0.55, scale: 0.11, pinchRatio: 0.42)], timestamp: 0.12, preferredPanelId: 0)
-        XCTAssertEqual(r4.overlay.gesture, .pinchDrag)
-        XCTAssertEqual(r4.overlay.targetPanel, 2)
-        XCTAssertEqual(r4.actions.count, 1)
-        if case let .transform(pid, dx, dy, dz, scale) = r4.actions[0] {
+        let r3 = sm.step(hands: [makeHand(x: 0.58, y: 0.55, scale: 0.11, pinchRatio: 0.38)], timestamp: 0.07, preferredPanelId: 0)
+        XCTAssertEqual(r3.overlay.gesture, .pinchDrag)
+        XCTAssertEqual(r3.overlay.targetPanel, 2)
+        XCTAssertEqual(r3.actions.count, 1)
+        if case let .transform(pid, dx, dy, dz, scale) = r3.actions[0] {
             XCTAssertEqual(pid, 2)
             XCTAssertGreaterThan(dx, 0.04)
             XCTAssertGreaterThan(dy, 0.015)
@@ -57,10 +53,34 @@ final class HandGestureTests: XCTestCase {
             XCTFail("Expected transform action")
         }
 
-        // Frame 5: pinchRatio > 0.48 cleanly releases pinch
-        let rRel = sm.step(hands: [makeHand(x: 0.65, y: 0.60, scale: 0.11, pinchRatio: 0.58)], timestamp: 0.20, preferredPanelId: 0)
+        // Frame 4: pinchRatio > 0.44 cleanly releases pinch
+        let rRel = sm.step(hands: [makeHand(x: 0.65, y: 0.60, scale: 0.11, pinchRatio: 0.54)], timestamp: 0.14, preferredPanelId: 0)
         XCTAssertEqual(rRel.overlay.gesture, .hover)
         XCTAssertTrue(rRel.actions.isEmpty)
+    }
+
+    func testHoverAntiFlickerGraceAcrossSingleMissedFrame() {
+        let sm = HandGestureStateMachine()
+        // Frame 1: hand begins pinching
+        let r1 = sm.step(hands: [makeHand(x: 0.50, y: 0.40, pinchRatio: 0.10)], timestamp: 0.00, preferredPanelId: 0)
+        XCTAssertEqual(r1.overlay.count, 1)
+        XCTAssertEqual(r1.overlay.gesture, .hover)
+
+        // Frame 2: single motion-blur miss (40ms < 140ms hoverGrace) -> cursor MUST stay visible without blinking!
+        let rMiss = sm.step(hands: [], timestamp: 0.04, preferredPanelId: 0)
+        XCTAssertEqual(rMiss.overlay.count, 1)
+        XCTAssertEqual(rMiss.overlay.gesture, .hover)
+
+        // Frame 3: hand returns pinching -> immediately locks pinch without restarting from 0!
+        let rLock = sm.step(hands: [makeHand(x: 0.51, y: 0.40, pinchRatio: 0.10)], timestamp: 0.08, preferredPanelId: 0)
+        XCTAssertEqual(rLock.overlay.gesture, .pinchDrag)
+
+        // Long absence (>140ms) hides hover cursor cleanly
+        sm.reset()
+        _ = sm.step(hands: [makeHand(x: 0.50, y: 0.40, pinchRatio: 0.70)], timestamp: 1.00, preferredPanelId: 0)
+        let rGone = sm.step(hands: [], timestamp: 1.25, preferredPanelId: 0)
+        XCTAssertEqual(rGone.overlay.count, 0)
+        XCTAssertEqual(rGone.overlay.gesture, .none)
     }
 
     func testAntiFistAndDeskHeightRejection() {

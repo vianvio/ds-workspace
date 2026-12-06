@@ -965,6 +965,7 @@ private:
                     //      razor-sharp active Full-HD pixels!).
                     constexpr float kInmoOverscanInv = 1.0f / 1.20f;
                     constexpr float kTileGuardPad = 0.03f;
+                    constexpr float kStereoGuardPad = 0.02f; // Tight 1.04x ATW guard in Stereo 3D -> 923x1038 (+33% sharper!)
                     // Physical horizontal half-FOV matching real waveguide optics (~31.0 deg total H, 1:1 square pixels)
                     constexpr float kSplitHalfH = 15.50f * 3.14159265358979323846f / 180.0f;
                     const float splitTanH = std::tan(kSplitHalfH);
@@ -986,6 +987,19 @@ private:
                         glViewport(0, 0, sc.width, sc.height);
 
                         const auto& v = views_[i];
+                        float tL = std::tan(v.fov.angleLeft)  * kInmoOverscanInv;
+                        float tR = std::tan(v.fov.angleRight) * kInmoOverscanInv;
+                        float tU = std::tan(v.fov.angleUp)    * kInmoOverscanInv;
+                        float tD = std::tan(v.fov.angleDown)  * kInmoOverscanInv;
+                        float tW = tR - tL;
+                        float tH = tU - tD;
+                        XrFovf stereoCrispFov{
+                            std::atan(tL - kStereoGuardPad * tW),
+                            std::atan(tR + kStereoGuardPad * tW),
+                            std::atan(tU + kStereoGuardPad * tH),
+                            std::atan(tD - kStereoGuardPad * tH)
+                        };
+
                         dsw::Mat4 viewMat;
                         dsw::Mat4 projMat;
                         if (splitFullHD) {
@@ -1006,14 +1020,16 @@ private:
                                 );
                             }
                         } else {
+                            // True Stereo 3D 6DoF (binocular=1): 0px center seam (independent eye waveguides)
+                            // with tight 1.04x ATW FOV (+33% sharper pixels vs default 1.20x overscan)!
                             dsw::Vec3 eyePos{v.pose.position.x, v.pose.position.y, v.pose.position.z};
                             dsw::Quat eyeRot{v.pose.orientation.x, v.pose.orientation.y,
                                              v.pose.orientation.z, v.pose.orientation.w};
                             dsw::Quat stableEyeRot = dsw::quatMultiply(dsw::quatFromAxisY(-yawDriftRad_), eyeRot);
                             viewMat = dsw::mat4InverseRigid(eyePos, stableEyeRot);
                             projMat = dsw::mat4ProjectionFromFov(
-                                v.fov.angleLeft, v.fov.angleRight,
-                                v.fov.angleUp, v.fov.angleDown,
+                                stereoCrispFov.angleLeft, stereoCrispFov.angleRight,
+                                stereoCrispFov.angleUp, stereoCrispFov.angleDown,
                                 0.05f, 50.0f
                             );
                         }
@@ -1027,7 +1043,12 @@ private:
                                 float vMax = 1.0f + kTileGuardPad;
                                 renderer_.renderHandOverlay(handOv, uMin, uMax, vMin, vMax, 16.0f / 9.0f, timeSec);
                             } else {
-                                renderer_.renderHandOverlay(handOv, 0.0f, 1.0f, 0.0f, 1.0f, 16.0f / 9.0f, timeSec);
+                                renderer_.renderHandOverlay(
+                                    handOv,
+                                    -kStereoGuardPad, 1.0f + kStereoGuardPad,
+                                    -kStereoGuardPad, 1.0f + kStereoGuardPad,
+                                    16.0f / 9.0f, timeSec
+                                );
                             }
                         }
                         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1039,12 +1060,6 @@ private:
                             // Preserve exact `views_[i].pose` (including ±31mm IPD eye offsets) so InmoXR's
                             // 6DoF ATW translation delta stays zero at rest and never splits the center seam!
                             projViews[i].pose = v.pose;
-                            float tL = std::tan(v.fov.angleLeft)  * kInmoOverscanInv;
-                            float tR = std::tan(v.fov.angleRight) * kInmoOverscanInv;
-                            float tU = std::tan(v.fov.angleUp)    * kInmoOverscanInv;
-                            float tD = std::tan(v.fov.angleDown)  * kInmoOverscanInv;
-                            float tW = tR - tL;
-                            float tH = tU - tD;
                             projViews[i].fov = {
                                 std::atan(tL - kTileGuardPad * tW),
                                 std::atan(tR + kTileGuardPad * tW),
@@ -1053,7 +1068,7 @@ private:
                             };
                         } else {
                             projViews[i].pose = v.pose;
-                            projViews[i].fov = v.fov;
+                            projViews[i].fov = stereoCrispFov;
                         }
                         projViews[i].subImage.swapchain = sc.handle;
                         projViews[i].subImage.imageRect.offset = {0, 0};

@@ -66,17 +66,19 @@ public final class HandGestureStateMachine {
     }
 
     public struct Config {
-        public var minPalmScale: Float = 0.080
-        /// Ignore hands resting on desk/keyboard (bottom 22% of 92° camera frame) when engaging a new pinch.
-        public var minInteractY: Float = 0.22
-        public var pinchEngageRatio: Float = 0.29
-        public var pinchReleaseRatio: Float = 0.48
-        public var pinchEngageFrames: Int = 3
+        public var minPalmScale: Float = 0.075
+        /// Ignore hands resting on desk/keyboard (bottom 20% of camera frame) when engaging a new pinch.
+        public var minInteractY: Float = 0.20
+        public var pinchEngageRatio: Float = 0.26
+        public var pinchReleaseRatio: Float = 0.44
+        public var pinchEngageFrames: Int = 2
         /// Hold active pinch lock through brief Vision occlusion/blur dropouts (seconds).
-        public var holdGraceSeconds: Double = 0.22
-        public var positionSmoothAlpha: Float = 0.42
+        public var holdGraceSeconds: Double = 0.28
+        /// Hold hovering hand cursor briefly across 1..3 motion-blur frames to eliminate ring flicker.
+        public var hoverGraceSeconds: Double = 0.14
+        public var positionSmoothAlpha: Float = 0.55
         public var depthSmoothAlpha: Float = 0.24
-        public var spanSmoothAlpha: Float = 0.35
+        public var spanSmoothAlpha: Float = 0.42
         /// 1:1 visual coupling with the AR hand ring at default 1.85m screen distance (`31°` H / `17.7°` V FoV).
         public var dragGainX: Float = 1.80
         public var dragGainY: Float = 1.05
@@ -85,8 +87,8 @@ public final class HandGestureStateMachine {
         public var enableSingleHandDepth: Bool = false
         public var depthGainZ: Float = 1.20
         public var depthDeadzoneLog: Float = 0.055
-        public var dragDeadzoneMeters: Float = 0.004
-        public var scaleDeadzone: Float = 0.012
+        public var dragDeadzoneMeters: Float = 0.003
+        public var scaleDeadzone: Float = 0.010
         public var minTwoHandSpan: Float = 0.08
         public var openPalmHoldSeconds: Double = 1.00
         public var openPalmCooldownSeconds: Double = 2.80
@@ -144,7 +146,7 @@ public final class HandGestureStateMachine {
     ) -> StepOutput {
         // Filter out tiny background noise hands or low-confidence detections
         let validHands = rawHands
-            .filter { $0.palmScale >= config.minPalmScale && $0.confidence >= 0.40 }
+            .filter { $0.palmScale >= config.minPalmScale && $0.confidence >= 0.28 }
             .prefix(2)
 
         updateTrackedHands(Array(validHands), timestamp: timestamp)
@@ -391,10 +393,13 @@ public final class HandGestureStateMachine {
             }
         }
 
-        // Preserve actively pinched hands through brief 1..4 frame Vision dropouts (holdGraceSeconds)
-        // so momentary motion blur or edge clipping never releases and re-locks onto the wrong panel!
+        // Preserve hands briefly across momentary Vision motion-blur dropouts:
+        //  - Pinched hands hold for `holdGraceSeconds` (280ms) so drags never drop or switch panels.
+        //  - Hovering hands hold for `hoverGraceSeconds` (140ms) so the AR cursor never blinks and
+        //    pinch engagement counter isn't wiped by a single blurry frame!
         for (idx, var prev) in tracked.enumerated() where !usedPrev.contains(idx) {
-            if prev.isPinched && (timestamp - prev.lastSeenTime) <= config.holdGraceSeconds && updated.count < 2 {
+            let grace = prev.isPinched ? config.holdGraceSeconds : config.hoverGraceSeconds
+            if (timestamp - prev.lastSeenTime) <= grace && updated.count < 2 {
                 prev.isOccluded = true
                 updated.append(prev)
             }

@@ -771,7 +771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderMenu.addItem(fullHdItem)
 
         let stereoItem = NSMenuItem(
-            title: "6DoF 双目立体 3D 模式（真 3D 景深 · 硬件半宽 960×1080）",
+            title: "零中缝 6DoF 双目立体 3D 模式（无接缝 · 1.04× 锐化 923×1038/眼）",
             action: #selector(onSelectRenderModeOpenXR6DoF),
             keyEquivalent: ""
         )

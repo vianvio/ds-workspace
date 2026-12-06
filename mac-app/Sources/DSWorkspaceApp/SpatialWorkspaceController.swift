@@ -157,7 +157,7 @@ final class SpatialWorkspaceController {
                 }
                 if self.handGestureEnabled {
                     self.handEngine.setEnabled(true)
-                    self.client.sendSetHandTracking(enabled: true, targetFps: 20, jpegQuality: 55)
+                    self.client.sendSetHandTracking(enabled: true, targetFps: 30, jpegQuality: 45)
                 }
             } else if case .disconnected = st {
                 self.stopPointerSync()
@@ -541,11 +541,11 @@ final class SpatialWorkspaceController {
         handGestureEnabled.toggle()
         handEngine.setEnabled(handGestureEnabled && client.isConnected)
         if client.isConnected {
-            client.sendSetHandTracking(enabled: handGestureEnabled, targetFps: 20, jpegQuality: 55)
+            client.sendSetHandTracking(enabled: handGestureEnabled, targetFps: 30, jpegQuality: 45)
         }
         onToast?(handGestureEnabled
-            ? "🖐️ 已开启手势控制（零漂移锁定）：单手捏合平移 · 双手捏合缩放 · 张掌居中稳停1秒回正"
-            : "已关闭手势控制（已释放摄像头并恢复 6DoF 视觉定位）")
+            ? "🖐️ 手势编辑模式已开（零漂移 3DoF）：单手捏合拖拽 · 双手捏合缩放 · 调好后按 ⌃⌥⌘H 自动恢复真 6DoF"
+            : "已关闭手势模式（已释放摄像头并自动恢复 6DoF 空间位移追踪）")
         onPanelsUpdated?()
     }
 

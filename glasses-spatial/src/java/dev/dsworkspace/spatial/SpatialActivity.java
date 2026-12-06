@@ -614,8 +614,10 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     // -------------------------------------------------------------------------
 
     private final class HandCameraStreamer {
+        // 640x360 (16:9) matches the waveguide FOV, trims useless desk/ceiling pixels,
+        // preserves full fingertip resolution for Apple Vision, and cuts glasses CPU & Wi-Fi load ~35%.
         private static final int CAP_W = 640;
-        private static final int CAP_H = 480;
+        private static final int CAP_H = 360;
 
         private final Object lock = new Object();
         private HandlerThread thread;
@@ -636,9 +638,9 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
 
         void start(int targetFps, int quality) {
             synchronized (lock) {
-                // Subtract small jitter margin so 24fps sensor frames (~41.7ms) don't beat-alias to 12fps!
+                // Subtract small jitter margin so 30fps sensor frames (~33.3ms) never beat-alias to 15fps!
                 long rawInterval = 1000L / Math.max(5, Math.min(30, targetFps));
-                minIntervalMs = Math.max(25L, rawInterval - 12L);
+                minIntervalMs = Math.max(18L, rawInterval - 12L);
                 jpegQuality = Math.max(25, Math.min(85, quality));
                 if (active) {
                     Log.i(TAG_CAM, "HandCameraStreamer updated: fps=" + targetFps + " q=" + jpegQuality);
@@ -711,12 +713,20 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
                         Range<Integer>[] ranges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
                         if (ranges != null) {
                             for (Range<Integer> r : ranges) {
-                                if (r.getUpper() == 24 && r.getLower() >= 15) {
+                                if (r.getUpper() == 30 && r.getLower() >= 24) {
                                     bestFps = r;
                                     break;
                                 }
                                 if (bestFps == null && r.getUpper() == 30) {
                                     bestFps = r;
+                                }
+                            }
+                            if (bestFps == null) {
+                                for (Range<Integer> r : ranges) {
+                                    if (r.getUpper() == 24) {
+                                        bestFps = r;
+                                        break;
+                                    }
                                 }
                             }
                         }

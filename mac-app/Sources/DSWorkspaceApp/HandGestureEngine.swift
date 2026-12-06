@@ -176,10 +176,10 @@ final class HandGestureEngine {
 
     private func extractHandSample(from obs: VNHumanHandPoseObservation) -> HandGestureStateMachine.HandSample? {
         guard let pts = try? obs.recognizedPoints(.all) else { return nil }
-        guard let wrist = pts[.wrist], wrist.confidence > 0.35,
-              let midMCP = pts[.middleMCP], midMCP.confidence > 0.35,
-              let thumbTip = pts[.thumbTip], thumbTip.confidence > 0.40,
-              let indexTip = pts[.indexTip], indexTip.confidence > 0.40 else {
+        guard let wrist = pts[.wrist], wrist.confidence > 0.25,
+              let midMCP = pts[.middleMCP], midMCP.confidence > 0.25,
+              let thumbTip = pts[.thumbTip], thumbTip.confidence > 0.30,
+              let indexTip = pts[.indexTip], indexTip.confidence > 0.30 else {
             return nil
         }
 
@@ -203,36 +203,24 @@ final class HandGestureEngine {
         let pinchRatio = pinchDist / palmScale
         let dIndex = pIndex.distance(to: pWrist) / palmScale
 
-        // Measure non-pinching fingertips relative to wrist to distinguish deliberate OK-pinch
-        // from closed fists, relaxed typing/mouse hands, and side-profile 2D tip overlaps.
-        var maxOtherExt: Float = 0
-        var visibleOtherCount = 0
         var dMid: Float = 0
         var dRng: Float = 0
         var dLit: Float = 0
-        if let midTip = pts[.middleTip], midTip.confidence > 0.38 {
+        if let midTip = pts[.middleTip], midTip.confidence > 0.35 {
             dMid = HandGestureStateMachine.Point2D(x: Float(midTip.location.x), y: Float(midTip.location.y)).distance(to: pWrist) / palmScale
-            maxOtherExt = max(maxOtherExt, dMid)
-            visibleOtherCount += 1
         }
-        if let ringTip = pts[.ringTip], ringTip.confidence > 0.38 {
+        if let ringTip = pts[.ringTip], ringTip.confidence > 0.35 {
             dRng = HandGestureStateMachine.Point2D(x: Float(ringTip.location.x), y: Float(ringTip.location.y)).distance(to: pWrist) / palmScale
-            maxOtherExt = max(maxOtherExt, dRng)
-            visibleOtherCount += 1
         }
-        if let littleTip = pts[.littleTip], littleTip.confidence > 0.38 {
+        if let littleTip = pts[.littleTip], littleTip.confidence > 0.35 {
             dLit = HandGestureStateMachine.Point2D(x: Float(littleTip.location.x), y: Float(littleTip.location.y)).distance(to: pWrist) / palmScale
-            maxOtherExt = max(maxOtherExt, dLit)
-            visibleOtherCount += 1
         }
 
-        // Valid deliberate pinch posture (for ENGAGING a new pinch):
-        //  - High tip confidence (rejects occluded back-of-hand hallucinated tip collapse)
-        //  - Index tip clearly extended beyond the knuckle line (rejects tightly curled fists)
-        //  - At least one non-pinching finger not tightly curled into palm (anti-fist gate)
-        let tipsConfident = thumbTip.confidence >= 0.48 && indexTip.confidence >= 0.48
-        let notCurledFist = (visibleOtherCount > 0) ? (maxOtherExt >= 1.05) : (pinchRatio < 0.24)
-        let isPinchPostureValid = tipsConfident && dIndex >= 1.00 && notCurledFist
+        // Natural first-person pinch posture (Vision Pro style):
+        // Real egocentric pinches naturally curl the middle/ring/little fingers and partially occlude thumbTip,
+        // so only reject tightly clenched fists where indexTip collapses back into the palm (`dIndex < 0.72`).
+        // Desk/keyboard hands are cleanly rejected by `minInteractY` in HandGestureStateMachine.
+        let isPinchPostureValid = dIndex >= 0.72
 
         // Open palm check: all 4 fingertips clearly extended away from wrist AND thumb open
         let isOpenPalm = (pinchRatio >= 0.65)
