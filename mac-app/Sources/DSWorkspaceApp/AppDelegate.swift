@@ -454,9 +454,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let hoverLabel = (pong.hoveredPanel >= 0 && pong.hoveredPanel < 4)
                 ? "注视面板 #\(pong.hoveredPanel)"
                 : "空间自由视野"
+            let dofTag: String
+            if pong.renderMode == .openXR6DoF3D {
+                dofTag = "Stereo 3D"
+            } else {
+                dofTag = pong.isExternal6DoFActive ? "Mac 6DoF" : "1080p 办公"
+            }
             self.spatialStatusMenuItem.title = String(
-                format: "6DoF 空间：✅ %@ · (%.2f, %.2f, %.2f)m",
-                hoverLabel, pong.headX, pong.headY, pong.headZ
+                format: "6DoF 空间：✅ %@ [%@] · (%.2f, %.2f, %.2f)m",
+                hoverLabel, dofTag, pong.headX, pong.headY, pong.headZ
             )
         }
 
@@ -759,10 +765,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         spatialHubMenu.addItem(NSMenuItem.separator())
 
-        // Display clarity: Render mode + Retina virtual display presets
+        // Display clarity: Office Single-Pass 1080p (default) + Preserved Stereo 3D + Retina presets
         let renderMenu = NSMenu()
         let fullHdItem = NSMenuItem(
-            title: "真 1080p 6DoF 超清模式（1920×1080 满像素 + 走动 6DoF · 推荐）",
+            title: "🖥️ 多窗口超清办公模式（单通 1080p 0 中缝 · 90Hz · Mac 6DoF + 常开手势 · 推荐）",
             action: #selector(onSelectRenderModeFullHD),
             keyEquivalent: ""
         )
@@ -771,7 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderMenu.addItem(fullHdItem)
 
         let stereoItem = NSMenuItem(
-            title: "零中缝 6DoF 双目立体 3D 模式（无接缝 · 1.04× 锐化 923×1038/眼）",
+            title: "🧊 双目立体 3D 模式（保留 Stereo 3D · 960×1080×2 · 硬件 6DoF）",
             action: #selector(onSelectRenderModeOpenXR6DoF),
             keyEquivalent: ""
         )
@@ -792,7 +798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             renderMenu.addItem(pItem)
         }
         let renderParent = NSMenuItem(
-            title: "✨ 清晰度与渲染模式（\(spatialController.renderMode == .fullHD1080p ? "真 1080p 6DoF" : "6DoF 3D 960p") · \(spatialController.virtualDisplayPreset.shortBadge)）",
+            title: "✨ 清晰度与渲染模式（\(spatialController.renderMode == .fullHD1080p ? "1080p 办公" : "Stereo 3D") · \(spatialController.virtualDisplayPreset.shortBadge)）",
             action: nil,
             keyEquivalent: ""
         )
@@ -819,15 +825,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         muteMacItem.isEnabled = spatialController.audioStreamingEnabled
         spatialHubMenu.addItem(muteMacItem)
 
-        // Phase 3: First-Person 16MP Camera + Apple Vision ANE Hand Gestures
+        // Quest 3 Always-On Hand Interaction & Mac VIO Camera Controls
+        let handStateLabel = !spatialController.handGestureEnabled
+            ? "已关闭（仅 3DoF 极省电）"
+            : (spatialController.handInteractionLocked ? "🔒 锁定防误触（单掌 0.85s 解锁）" : "🖐️ 编辑就绪（底条抓着走 · 四角缩放）")
         let handItem = NSMenuItem(
-            title: "🖐️ 第一视角手势交互（捏合拖拽 / 双手缩放 · ⌃⌥⌘H）",
+            title: "手势交互：\(handStateLabel) (⌃⌥⌘H)",
             action: #selector(onToggleHandGesture),
             keyEquivalent: ""
         )
         handItem.target = self
-        handItem.state = spatialController.handGestureEnabled ? .on : .off
+        handItem.state = (spatialController.handGestureEnabled && !spatialController.handInteractionLocked) ? .on : .off
         spatialHubMenu.addItem(handItem)
+
+        let camMasterItem = NSMenuItem(
+            title: "📷 眼镜视觉追踪流（Mac 6DoF 定位 + 常开手势 · 30fps）",
+            action: #selector(onToggleCameraVisionMaster),
+            keyEquivalent: ""
+        )
+        camMasterItem.target = self
+        camMasterItem.state = spatialController.handGestureEnabled ? .on : .off
+        spatialHubMenu.addItem(camMasterItem)
 
         spatialHubMenu.addItem(NSMenuItem.separator())
 
@@ -1024,6 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onToggleSpatialAudio()         { spatialController.toggleAudioStreaming() }
     @objc private func onToggleMuteMacSpeakers()      { spatialController.toggleMuteMacOnAudioStream() }
     @objc private func onToggleHandGesture()          { spatialController.toggleHandGestureTracking() }
+    @objc private func onToggleCameraVisionMaster()   { spatialController.toggleCameraVisionMasterSwitch() }
 
     @objc private func onSelectVirtualDisplayPreset(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,

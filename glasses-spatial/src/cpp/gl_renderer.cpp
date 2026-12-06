@@ -195,6 +195,126 @@ void main() {
 }
 )";
 
+// Meta Quest 3 / Vision Pro style additive Spatial Window Chrome:
+// Renders outside the video bezel (0 interference with text sharpness!) around the currently
+// gazed or carried panel:
+//  - Floating Bottom Grab Pill (hover = cyan glow, active walk-carry = pulsing emerald-cyan)
+//  - 4 Corner Curved L-Brackets (hover = bright amber-gold resize highlight)
+//  - Side / Top Border Resize Edge Bar (hover = bright amber-gold highlight)
+static const char* kChromeVS = R"(#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUV;
+uniform mat4 uMVP;
+out vec2 vPanelUV;
+void main() {
+    // Expanded quad spans u in [-0.08, 1.08], v in [-0.08, 1.18]
+    vPanelUV = vec2(-0.08 + aUV.x * 1.16, -0.08 + aUV.y * 1.26);
+    gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)";
+
+static const char* kChromeFS = R"(#version 300 es
+precision highp float;
+in vec2 vPanelUV;
+uniform vec4 uParams; // (aspect, hotZone, carried, timeSec)
+uniform vec3 uAccent;
+out vec4 fragColor;
+
+float sdCapsule(vec2 p, vec2 a, vec2 b, float r) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h) - r;
+}
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+void main() {
+    float aspect  = max(0.5, uParams.x);
+    float zone    = uParams.y;
+    float carried = uParams.z;
+    float t       = uParams.w;
+
+    // Aspect-normalized panel coordinates: center = (0,0), panel box = [-halfW..+halfW] x [-0.5..+0.5]
+    // Note: +Y is DOWN here (matching vPanelUV.y: 0=top, 1=bottom, 1.07=below bottom edge).
+    float halfW = 0.5 * aspect;
+    float halfH = 0.5;
+    vec2 p = (vPanelUV - vec2(0.5, 0.5)) * vec2(aspect, 1.0);
+
+    vec3 col = vec3(0.0);
+
+    // 1. Quest 3 Floating Bottom Grab Pill (centered at y = +0.568, just below bottom bezel)
+    {
+        bool bottomHot = (zone > 0.5 && zone < 1.5);
+        bool isCarry   = (carried > 0.5);
+        float pillHalfLen = isCarry ? (0.19 * aspect) : (bottomHot ? (0.175 * aspect) : (0.135 * aspect));
+        float pillRad     = isCarry ? 0.017 : (bottomHot ? 0.015 : 0.010);
+        vec2 pillCenter   = vec2(0.0, halfH + 0.068);
+        float dPill = sdCapsule(p - pillCenter, vec2(-pillHalfLen, 0.0), vec2(pillHalfLen, 0.0), pillRad);
+        float fill = smoothstep(0.005, -0.002, dPill);
+        float glow = exp(-max(dPill, 0.0) * 55.0) * (isCarry ? 0.48 : (bottomHot ? 0.38 : 0.10));
+
+        vec3 pillCol = vec3(0.80, 0.90, 0.98) * 0.62;
+        if (isCarry) {
+            float pulse = 0.90 + 0.12 * sin(t * 7.0);
+            pillCol = vec3(0.18, 1.00, 0.72) * pulse;
+        } else if (bottomHot) {
+            pillCol = vec3(0.32, 0.96, 1.00) * 1.00;
+        }
+        col += pillCol * (fill + glow);
+    }
+
+    // 2. Four Corner Curved L-Brackets hugging slightly outside the window bezel
+    {
+        vec2 outerExt = vec2(halfW + 0.026, halfH + 0.026);
+        float dBox = sdRoundedBox(p, outerExt, 0.052);
+        // Which quadrant does this fragment belong to?
+        // TL: x<0, y<0 (zone 2) | TR: x>0, y<0 (zone 3) | BL: x<0, y>0 (zone 4) | BR: x>0, y>0 (zone 5)
+        float qZone = (p.y < 0.0) ? (p.x < 0.0 ? 2.0 : 3.0) : (p.x < 0.0 ? 4.0 : 5.0);
+        bool cornerHot = (abs(zone - qZone) < 0.35);
+
+        float armLen = cornerHot ? 0.155 : 0.115;
+        float thick  = cornerHot ? 0.014 : 0.009;
+        // Keep only the L-bracket arc near each corner
+        float inCornerX = step(outerExt.x - armLen, abs(p.x));
+        float inCornerY = step(outerExt.y - armLen, abs(p.y));
+        // Exclude pixels deep inside the video quad itself so video text stays 100% clean
+        float outsideVideo = step(0.004, sdRoundedBox(p, vec2(halfW, halfH), 0.022));
+        float bracketMask = inCornerX * inCornerY * outsideVideo;
+
+        if (bracketMask > 0.5) {
+            float stroke = smoothstep(thick, 0.0015, abs(dBox));
+            float glow   = exp(-abs(dBox) * 58.0) * (cornerHot ? 0.45 : 0.12);
+            vec3 cCol = cornerHot ? vec3(1.00, 0.80, 0.22) : vec3(0.80, 0.90, 0.98) * 0.52;
+            col += cCol * (stroke + glow);
+        }
+    }
+
+    // 3. Active Side / Top Border Resize Highlight (zones 6=Left, 7=Right, 8=Top)
+    if (zone > 5.5 && zone < 8.5) {
+        float dEdge = 10.0;
+        if (zone < 6.5) {
+            // Left border
+            dEdge = sdCapsule(p, vec2(-halfW - 0.020, -0.26), vec2(-halfW - 0.020, 0.26), 0.011);
+        } else if (zone < 7.5) {
+            // Right border
+            dEdge = sdCapsule(p, vec2(halfW + 0.020, -0.26), vec2(halfW + 0.020, 0.26), 0.011);
+        } else {
+            // Top border
+            dEdge = sdCapsule(p, vec2(-0.24 * aspect, -halfH - 0.020), vec2(0.24 * aspect, -halfH - 0.020), 0.011);
+        }
+        float barFill = smoothstep(0.004, -0.001, dEdge);
+        float barGlow = exp(-max(dEdge, 0.0) * 60.0) * 0.40;
+        col += vec3(1.00, 0.80, 0.22) * (barFill + barGlow);
+    }
+
+    if (max(col.r, max(col.g, col.b)) < 0.005) discard;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+)";
+
 const char* kHandVS = R"(#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
@@ -214,7 +334,7 @@ in vec2 vScreenUV;
 uniform vec4 uMeta; // (count, gesture, progress, timeSec)
 uniform vec4 uSpan; // (uMin, uMax, vMin, vMax)
 uniform vec4 uH0;   // (u, v, pinch, fullAspect)
-uniform vec4 uH1;   // (u, v, pinch, 0)
+uniform vec4 uH1;   // (u, v, pinch, lockedFlag)
 out vec4 fragColor;
 
 float sdSegment(vec2 p, vec2 a, vec2 b) {
@@ -223,65 +343,92 @@ float sdSegment(vec2 p, vec2 a, vec2 b) {
     return length(pa - ba * h);
 }
 
-vec3 drawHandRing(vec2 uv, vec3 h, float gesture, float progress, float aspect, float t) {
+vec3 drawHandRing(vec2 uv, vec3 h, float gesture, float progress, float aspect, float locked, float t) {
     vec2 d = (uv - h.xy) * vec2(aspect, 1.0);
     float dist = length(d);
     float pinch = clamp(h.z, 0.0, 1.0);
 
-    // Smoothly contract ring as thumb & index approach each other
-    float radius = mix(0.036, 0.020, pinch);
-    float thick  = mix(0.0040, 0.0055, pinch);
+    // Compact, crisp Quest 3 cursor dot/ring so it never obscures text
+    float radius = mix(0.024, 0.015, pinch);
+    float thick  = mix(0.0032, 0.0046, pinch);
 
-    // Color palette: cyan (hover) -> emerald (pinch drag) -> gold (two-hand scale)
-    vec3 colHover = vec3(0.18, 0.85, 1.00);
-    vec3 colPinch = vec3(0.15, 1.00, 0.58);
-    vec3 colScale = vec3(1.00, 0.80, 0.22);
-    vec3 baseCol = mix(colHover, colPinch, pinch);
+    // Palette:
+    //  hover = crisp cyan | carry = emerald-cyan | resize/scale = amber-gold
+    //  palm mode toggle = electric violet | dual-palm recenter = bright mint-green
+    vec3 colHover  = vec3(0.22, 0.88, 1.00);
+    vec3 colCarry  = vec3(0.16, 1.00, 0.68);
+    vec3 colResize = vec3(1.00, 0.80, 0.22);
+    vec3 colToggle = vec3(0.76, 0.48, 1.00);
+    vec3 colRecen  = vec3(0.28, 1.00, 0.62);
+
+    vec3 baseCol = mix(colHover, colCarry, pinch);
+    float dim = 1.0;
     if (gesture > 2.5 && gesture < 3.5) {
-        baseCol = colScale;
-    } else if (gesture > 3.5) {
-        baseCol = vec3(0.30, 0.95, 1.00);
+        baseCol = colResize;
+    } else if (gesture > 3.5 && gesture < 4.5) {
+        baseCol = colToggle;
+    } else if (gesture > 4.5 && gesture < 5.5) {
+        baseCol = colRecen;
+    } else if (locked > 0.5) {
+        // In View-Lock reading mode, keep hand indicator whisper-quiet unless charging unlock!
+        baseCol = vec3(0.45, 0.55, 0.68);
+        dim = 0.24;
     }
 
-    float ring = smoothstep(thick, 0.0012, abs(dist - radius));
-    float halo = exp(-abs(dist - radius) * 58.0) * 0.35;
-    float core = smoothstep(mix(0.007, 0.011, pinch), 0.003, dist) * mix(0.65, 1.0, pinch);
+    float ring = smoothstep(thick, 0.0010, abs(dist - radius));
+    float halo = exp(-abs(dist - radius) * 68.0) * 0.28;
+    float core = smoothstep(mix(0.0055, 0.0095, pinch), 0.0022, dist) * mix(0.75, 1.0, pinch);
 
-    vec3 outCol = baseCol * (ring * 0.95 + halo + core);
+    vec3 outCol = baseCol * (ring * 0.92 + halo + core) * dim;
 
-    // Open-palm recenter charging progress arc (clockwise from 12 o'clock)
-    if (gesture > 3.5 && progress > 0.01) {
-        float arcR = 0.048;
-        float arcMask = smoothstep(0.0055, 0.0015, abs(dist - arcR));
-        float ang = atan(d.x, d.y); // 0 at top (+Y), clockwise positive
+    // Radial charging ring for Single-Palm Mode Switch (gesture 4) or Dual-Palm Recenter (gesture 5)
+    if (gesture > 3.5 && gesture < 5.5 && progress > 0.01) {
+        float arcR = 0.044;
+        float arcMask = smoothstep(0.0052, 0.0014, abs(dist - arcR));
+        float ang = atan(d.x, d.y); // 0 at 12 o'clock, clockwise positive
         if (ang < 0.0) ang += 6.2831853;
         float frac = ang / 6.2831853;
         float filled = step(frac, progress);
-        outCol += vec3(0.45, 1.00, 0.85) * arcMask * filled * (0.9 + 0.1 * sin(t * 10.0));
+        vec3 arcCol = (gesture < 4.5) ? colToggle : colRecen;
+        outCol += arcCol * arcMask * filled * (0.92 + 0.08 * sin(t * 10.0));
     }
     return outCol;
 }
 
 void main() {
-    float count = uMeta.x;
-    if (count < 0.5) discard;
+    float count    = uMeta.x;
     float gesture  = uMeta.y;
     float progress = uMeta.z;
     float timeSec  = uMeta.w;
     float aspect   = uH0.w;
+    float locked   = uH1.w;
 
-    vec3 col = drawHandRing(vScreenUV, uH0.xyz, gesture, progress, aspect, timeSec);
-    if (count > 1.5) {
-        col += drawHandRing(vScreenUV, uH1.xyz, gesture, 0.0, aspect, timeSec);
-        // Glowing zoom tension bar between both hands during Two-Hand Pinch Scale
-        if (gesture > 2.5 && gesture < 3.5) {
-            vec2 p = vScreenUV * vec2(aspect, 1.0);
-            vec2 a = uH0.xy * vec2(aspect, 1.0);
-            vec2 b = uH1.xy * vec2(aspect, 1.0);
-            float seg = sdSegment(p, a, b);
-            float line = smoothstep(0.0042, 0.0010, seg) * 0.72;
-            float glow = exp(-seg * 90.0) * 0.25;
-            col += vec3(1.00, 0.82, 0.28) * (line + glow);
+    vec3 col = vec3(0.0);
+
+    // Subtle top-center mode flash pill on lock/unlock feedback (gesture == 6)
+    if (gesture > 5.5 && gesture < 6.5) {
+        vec2 p = (vScreenUV - vec2(0.5, 0.91)) * vec2(aspect, 1.0);
+        float dBar = sdSegment(p, vec2(-0.14, 0.0), vec2(0.14, 0.0)) - 0.012;
+        float fill = smoothstep(0.004, -0.001, dBar);
+        vec3 fCol = (locked > 0.5) ? vec3(1.00, 0.62, 0.18) : vec3(0.20, 0.96, 1.00);
+        col += fCol * fill * 0.95;
+    }
+
+    if (count >= 0.5) {
+        col += drawHandRing(vScreenUV, uH0.xyz, gesture, progress, aspect, locked, timeSec);
+        if (count > 1.5) {
+            float p1 = (gesture > 4.5 && gesture < 5.5) ? progress : 0.0;
+            col += drawHandRing(vScreenUV, uH1.xyz, gesture, p1, aspect, locked, timeSec);
+            // Glowing zoom tension bar between both hands during Two-Hand Pinch Scale
+            if (gesture > 2.5 && gesture < 3.5) {
+                vec2 p = vScreenUV * vec2(aspect, 1.0);
+                vec2 a = uH0.xy * vec2(aspect, 1.0);
+                vec2 b = uH1.xy * vec2(aspect, 1.0);
+                float seg = sdSegment(p, a, b);
+                float line = smoothstep(0.0040, 0.0010, seg) * 0.70;
+                float glow = exp(-seg * 90.0) * 0.24;
+                col += vec3(1.00, 0.82, 0.28) * (line + glow);
+            }
         }
     }
 
@@ -338,6 +485,7 @@ GLuint GLRenderer::linkProgram(const char* vsSrc, const char* fsSrc) {
 bool GLRenderer::init() {
     standbyProg_ = linkProgram(kPanelVS, kStandbyFS);
     videoProg_ = linkProgram(kPanelVS, kVideoFS);
+    chromeProg_ = linkProgram(kChromeVS, kChromeFS);
     handProg_ = linkProgram(kHandVS, kHandFS);
     if (!standbyProg_) {
         LOGE("Failed to build standby shader program");
@@ -345,6 +493,9 @@ bool GLRenderer::init() {
     }
     if (!videoProg_) {
         LOGI("Video OES shader unavailable; standby panels still active");
+    }
+    if (!chromeProg_) {
+        LOGI("Spatial Chrome shader unavailable; continuing without Quest 3 handles");
     }
     if (!handProg_) {
         LOGI("Hand HUD shader unavailable; continuing without AR hand overlay");
@@ -365,6 +516,12 @@ bool GLRenderer::init() {
         uVideoPointer_   = glGetUniformLocation(videoProg_, "uPointer");
         uVideoState_     = glGetUniformLocation(videoProg_, "uState");
         uVideoTexelSize_ = glGetUniformLocation(videoProg_, "uTexelSize");
+    }
+
+    if (chromeProg_) {
+        uChromeMVP_    = glGetUniformLocation(chromeProg_, "uMVP");
+        uChromeParams_ = glGetUniformLocation(chromeProg_, "uParams");
+        uChromeAccent_ = glGetUniformLocation(chromeProg_, "uAccent");
     }
 
     if (handProg_) {
@@ -392,6 +549,7 @@ void GLRenderer::shutdown() {
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
     if (standbyProg_) { glDeleteProgram(standbyProg_); standbyProg_ = 0; }
     if (videoProg_) { glDeleteProgram(videoProg_); videoProg_ = 0; }
+    if (chromeProg_) { glDeleteProgram(chromeProg_); chromeProg_ = 0; }
     if (handProg_) { glDeleteProgram(handProg_); handProg_ = 0; }
 }
 
@@ -411,7 +569,8 @@ void GLRenderer::renderEye(
     const Mat4& viewMatrix,
     const Mat4& projMatrix,
     const std::array<SpatialPanel, kMaxSpatialPanels>& panels,
-    float timeSec
+    float timeSec,
+    bool showSpatialChrome
 ) {
     // Pure transparent black for additive AR optics (INMO Future waveguides)
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -456,6 +615,41 @@ void GLRenderer::renderEye(
         }
     }
 
+    // Second pass: Meta Quest 3 additive spatial chrome (Bottom Grab Pill + 4 Corner L-Brackets)
+    // drawn cleanly outside the video border on the gazed / carried / hovered-handle panel!
+    if (showSpatialChrome && chromeProg_ != 0) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        glDepthMask(GL_FALSE);
+        glUseProgram(chromeProg_);
+        for (const auto& p : panels) {
+            if (!p.visible) continue;
+            if (!p.hovered && !p.carried && p.hoveredHotZone == HOTZONE_NONE) continue;
+            float h = p.heightMeters();
+            Quat q = p.orientation();
+            Vec3 upAxis = rotateByQuat(q, {0.0f, 1.0f, 0.0f});
+            Vec3 normalAxis = rotateByQuat(q, {0.0f, 0.0f, 1.0f});
+            // Offset chrome slightly in front (+2mm) & center-shifted -0.05*H for bottom grab pill margin
+            Vec3 chromePos = p.position - upAxis * (0.05f * h) + normalAxis * 0.002f;
+            Mat4 chromeModel = mat4FromTranslationRotationScale(
+                chromePos, q, {p.widthMeters * 1.16f, h * 1.26f, 1.0f}
+            );
+            Mat4 chromeMVP = mat4Multiply(vp, chromeModel);
+            glUniformMatrix4fv(uChromeMVP_, 1, GL_FALSE, chromeMVP.m);
+            glUniform4f(
+                uChromeParams_,
+                p.aspectRatio,
+                static_cast<float>(p.hoveredHotZone),
+                p.carried ? 1.0f : 0.0f,
+                timeSec
+            );
+            glUniform3f(uChromeAccent_, p.accentR, p.accentG, p.accentB);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+    }
+
     glBindVertexArray(0);
     glUseProgram(0);
 }
@@ -469,7 +663,7 @@ void GLRenderer::renderHandOverlay(
     float fullAspect,
     float timeSec
 ) {
-    if (ov.count <= 0 || handProg_ == 0 || vao_ == 0) return;
+    if ((ov.count <= 0 && ov.gesture != 6) || handProg_ == 0 || vao_ == 0) return;
 
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -479,7 +673,7 @@ void GLRenderer::renderHandOverlay(
     glUniform4f(uHandMeta_, static_cast<float>(ov.count), static_cast<float>(ov.gesture), ov.progress, timeSec);
     glUniform4f(uHandSpan_, uMin, uMax, vMin, vMax);
     glUniform4f(uHand0_, ov.h0U, ov.h0V, ov.h0Pinch, fullAspect);
-    glUniform4f(uHand1_, ov.h1U, ov.h1V, ov.h1Pinch, 0.0f);
+    glUniform4f(uHand1_, ov.h1U, ov.h1V, ov.h1Pinch, ov.interactionLocked ? 1.0f : 0.0f);
 
     glBindVertexArray(vao_);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);

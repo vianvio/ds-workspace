@@ -7,6 +7,7 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <android/looper.h>
+#include <android/native_window_jni.h>
 #include <android/sensor.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -68,7 +69,7 @@ struct HeadSnapshot {
 
 class OpenXREngine {
 public:
-    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj, jobject /*surfaceObj*/, jint renderMode) {
+    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj, jobject surfaceObj, jint renderMode) {
         std::lock_guard<std::mutex> lk(lifeMu_);
         // If previous threads exited asynchronously (e.g., after XR_SESSION_STATE_LOSS_PENDING),
         // join and reset them cleanly before starting a fresh session!
@@ -76,9 +77,13 @@ public:
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
         if (sensorThread_.joinable()) sensorThread_.join();
+        if (nativeWindow_) {
+            ANativeWindow_release(nativeWindow_);
+            nativeWindow_ = nullptr;
+        }
 
         vm_ = vm;
-        renderMode_.store((renderMode == 1) ? 1 : 0); // 0 = True 6DoF Full-HD 1920x1080, 1 = OpenXR 6DoF Stereo 3D
+        renderMode_.store((renderMode == 1) ? 1 : 0); // 0 = Native Single-Pass 1080p Office + Mac 6DoF VIO, 1 = OpenXR Stereo 3D 6DoF
         appliedDisplayMode_ = -1;
         displayModeRetryCount_ = 0;
         JNIEnv* env = nullptr;
@@ -101,6 +106,14 @@ public:
             onKeepScreenOnMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeKeepScreenOnChanged", "(Z)V");
             onRequestRenderModeMethod_ = env->GetMethodID(activityClassGlobal_, "onNativeRequestRenderMode", "(I)V");
             onSetHandTrackingMethod_   = env->GetMethodID(activityClassGlobal_, "onNativeSetHandTracking", "(ZII)V");
+            if (renderMode_.load() == 0 && surfaceObj) {
+                nativeWindow_ = ANativeWindow_fromSurface(env, surfaceObj);
+            }
+        }
+
+        if (renderMode_.load() == 0 && !nativeWindow_) {
+            LOGE("Native Full-HD Office mode requested without valid Surface; waiting for SurfaceView");
+            return;
         }
 
         sessionState_ = XR_SESSION_STATE_UNKNOWN;
@@ -115,16 +128,28 @@ public:
         vioRecoverStage_.store(0);
         lastVioPos_ = {0.0f, 0.0f, 0.0f};
         vioLastPosMovedTime_ = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> elk(extPosMu_);
+            extHeadPosTarget_ = {0.0f, 0.0f, 0.0f};
+            extHeadPosSmooth_ = {0.0f, 0.0f, 0.0f};
+            extHeadPosOrigin_ = {0.0f, 0.0f, 0.0f};
+            extHeadPosValid_ = false;
+        }
+        latestGazedPanel_.store(0);
+        latestHandHotZone_.store(dsw::HOTZONE_NONE);
         screenKeepOnActive_ = true;
         stillAnchorValid_ = false;
         recenterRequested_.store(true);
         running_.store(true);
         sensorThread_ = std::thread(&OpenXREngine::qtiSensorLoop, this);
         netThread_ = std::thread(&OpenXREngine::netServerLoop, this);
-        LOGI("Starting Unified OpenXR SixDof Engine (mode=%d: %s)",
-             renderMode_.load(),
-             renderMode_.load() == 0 ? "True 6DoF Full-HD 1920x1080" : "True 6DoF Stereo 3D 960x1080");
-        renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
+        if (renderMode_.load() == 0) {
+            LOGI("Starting Native Single-Pass 1920x1080 Office Engine (0px seam + 200Hz QTI + Mac VIO 6DoF)");
+            renderThread_ = std::thread(&OpenXREngine::fullHdLoop, this);
+        } else {
+            LOGI("Starting OpenXR SixDof Stereo 3D Engine (960x1080x2 Half-SBS + InmoXR VIO)");
+            renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
+        }
     }
 
     void stop() {
@@ -139,6 +164,10 @@ public:
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
         if (sensorThread_.joinable()) sensorThread_.join();
+        if (nativeWindow_) {
+            ANativeWindow_release(nativeWindow_);
+            nativeWindow_ = nullptr;
+        }
 
         if (vm_) {
             JNIEnv* env = nullptr;
@@ -164,15 +193,35 @@ public:
         workspace_.setPanelStreamState(panelId, true, aspectRatio);
     }
 
-    void sendHandCameraFrame(int width, int height, int rotationDeg, const uint8_t* jpegData, size_t jpegLen) {
+    void sendHandCameraFrame(
+        int width,
+        int height,
+        int rotationDeg,
+        int64_t timestampUs,
+        float focalNorm,
+        const uint8_t* jpegData,
+        size_t jpegLen
+    ) {
         if (!running_.load() || !jpegData || jpegLen == 0 || jpegLen > 512 * 1024) return;
         // Non-blocking lock: drop stale camera frame if socket is busy so Camera2 never stalls
         std::unique_lock<std::mutex> lk(sendMu_, std::try_to_lock);
         if (!lk.owns_lock() || activeClientFD_ < 0) return;
 
+        dsw::Quat hq{0.0f, 0.0f, 0.0f, 1.0f};
+        dsw::Vec3 lacc{0.0f, 0.0f, 0.0f};
+        {
+            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+            hq = headRotGl_;
+            lacc = linAccWorld_;
+        }
+        uint8_t gazedPanel = static_cast<uint8_t>(latestGazedPanel_.load());
+        uint8_t hotZone    = latestHandHotZone_.load();
+        uint32_t epoch     = recenterEpoch_.load();
+
         uint32_t seq = ++camSeq_;
-        uint32_t payLen = static_cast<uint32_t>(8 + jpegLen);
-        uint8_t hdr[dsw::kSpatialHeaderSize + 8] = {0};
+        constexpr size_t kMetaSize = 48;
+        uint32_t payLen = static_cast<uint32_t>(8 + kMetaSize + jpegLen);
+        uint8_t hdr[dsw::kSpatialHeaderSize + 8 + kMetaSize] = {0};
         hdr[0] = static_cast<uint8_t>(dsw::kSpatialMagic & 0xFF);
         hdr[1] = static_cast<uint8_t>((dsw::kSpatialMagic >> 8) & 0xFF);
         hdr[2] = dsw::MSG_HAND_CAMERA_FRAME;
@@ -183,11 +232,28 @@ public:
         uint16_t w16 = static_cast<uint16_t>(width);
         uint16_t h16 = static_cast<uint16_t>(height);
         uint16_t r16 = static_cast<uint16_t>(rotationDeg);
-        uint16_t f16 = 0;
+        uint16_t f16 = 0x0001u; // bit0 = carries 48B VIO pose + IMU + Quest 3 hot-zone metadata
         std::memcpy(&hdr[16], &w16, 2);
         std::memcpy(&hdr[18], &h16, 2);
         std::memcpy(&hdr[20], &r16, 2);
         std::memcpy(&hdr[22], &f16, 2);
+
+        uint64_t tsU64 = static_cast<uint64_t>(timestampUs > 0 ? timestampUs : 0);
+        float fn = (focalNorm > 0.1f && focalNorm < 5.0f) ? focalNorm : 0.4811f;
+        std::memcpy(&hdr[24], &tsU64, 8);
+        std::memcpy(&hdr[32], &hq.x, 4);
+        std::memcpy(&hdr[36], &hq.y, 4);
+        std::memcpy(&hdr[40], &hq.z, 4);
+        std::memcpy(&hdr[44], &hq.w, 4);
+        std::memcpy(&hdr[48], &lacc.x, 4);
+        std::memcpy(&hdr[52], &lacc.y, 4);
+        std::memcpy(&hdr[56], &lacc.z, 4);
+        std::memcpy(&hdr[60], &fn, 4);
+        hdr[64] = gazedPanel;
+        hdr[65] = hotZone;
+        hdr[66] = 0;
+        hdr[67] = 0;
+        std::memcpy(&hdr[68], &epoch, 4);
 
         if (sendAll(activeClientFD_, hdr, sizeof(hdr))) {
             sendAll(activeClientFD_, jpegData, jpegLen);
@@ -248,6 +314,293 @@ private:
         LOGI("OpenGL ES Renderer: %s | Version: %s",
              glGetString(GL_RENDERER), glGetString(GL_VERSION));
         return true;
+    }
+
+    bool initWindowEGL(int32_t& outWidth, int32_t& outHeight) {
+        if (!nativeWindow_) return false;
+        eglDisplay_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (eglDisplay_ == EGL_NO_DISPLAY) {
+            LOGE("Window eglGetDisplay failed");
+            return false;
+        }
+        EGLint major = 0, minor = 0;
+        if (!eglInitialize(eglDisplay_, &major, &minor)) {
+            LOGE("Window eglInitialize failed");
+            return false;
+        }
+        const EGLint cfgAttribs[] = {
+            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+            EGL_RED_SIZE, 8,
+            EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8,
+            EGL_ALPHA_SIZE, 8,
+            EGL_DEPTH_SIZE, 24,
+            EGL_NONE
+        };
+        EGLint numCfg = 0;
+        if (!eglChooseConfig(eglDisplay_, cfgAttribs, &eglConfig_, 1, &numCfg) || numCfg < 1) {
+            LOGE("Window eglChooseConfig failed (numCfg=%d)", numCfg);
+            return false;
+        }
+        const EGLint ctxAttribs[] = {
+            EGL_CONTEXT_CLIENT_VERSION, 3,
+            EGL_NONE
+        };
+        eglContext_ = eglCreateContext(eglDisplay_, eglConfig_, EGL_NO_CONTEXT, ctxAttribs);
+        if (eglContext_ == EGL_NO_CONTEXT) {
+            LOGE("Window eglCreateContext failed (err=0x%x)", eglGetError());
+            return false;
+        }
+        eglSurface_ = eglCreateWindowSurface(eglDisplay_, eglConfig_, nativeWindow_, nullptr);
+        if (eglSurface_ == EGL_NO_SURFACE) {
+            LOGE("eglCreateWindowSurface failed (err=0x%x)", eglGetError());
+            return false;
+        }
+        if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
+            LOGE("Window eglMakeCurrent failed");
+            return false;
+        }
+        eglSwapInterval(eglDisplay_, 1);
+        EGLint w = 0, h = 0;
+        eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &w);
+        eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &h);
+        outWidth = w > 0 ? w : 1920;
+        outHeight = h > 0 ? h : 1080;
+        LOGI("Native Single-Pass 1080p EGL window ready: %dx%d | GPU: %s",
+             outWidth, outHeight, glGetString(GL_RENDERER));
+        return true;
+    }
+
+    void updateStillnessWakeLock(
+        JNIEnv* env,
+        bool qtiReady,
+        bool resetAnchor,
+        std::chrono::steady_clock::time_point nowClock
+    ) {
+        if (!qtiReady) return;
+        dsw::Quat curQti;
+        {
+            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+            curQti = qtiQuat_;
+        }
+        if (!stillAnchorValid_ || resetAnchor) {
+            stillAnchorQti_ = curQti;
+            lastMotionTime_ = nowClock;
+            stillAnchorValid_ = true;
+            return;
+        }
+        float dotVal = std::fabs(
+            curQti.x * stillAnchorQti_.x + curQti.y * stillAnchorQti_.y +
+            curQti.z * stillAnchorQti_.z + curQti.w * stillAnchorQti_.w
+        );
+        float angleDeg = 2.0f * std::acos(std::clamp(dotVal, 0.0f, 1.0f)) * 57.2958f;
+        float thresholdDeg = screenKeepOnActive_ ? 0.50f : 3.00f;
+        if (angleDeg > thresholdDeg) {
+            stillAnchorQti_ = curQti;
+            lastMotionTime_ = nowClock;
+            if (!screenKeepOnActive_) {
+                screenKeepOnActive_ = true;
+                LOGI("Significant motion detected (%.2f deg) — re-enabling FLAG_KEEP_SCREEN_ON", angleDeg);
+                if (env && activityGlobal_ && onKeepScreenOnMethod_) {
+                    env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_TRUE);
+                }
+            }
+        } else if (screenKeepOnActive_) {
+            auto stillSec = std::chrono::duration_cast<std::chrono::seconds>(nowClock - lastMotionTime_).count();
+            if (stillSec >= 20) {
+                screenKeepOnActive_ = false;
+                LOGI("Glasses stationary for %llds — releasing FLAG_KEEP_SCREEN_ON for auto-sleep",
+                     static_cast<long long>(stillSec));
+                if (env && activityGlobal_ && onKeepScreenOnMethod_) {
+                    env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_FALSE);
+                }
+            }
+        }
+    }
+
+    /// Native Single-Pass 1920x1080 Office Mode (Zero InmoXRRuntime, Physical 0.000px Center Seam,
+    /// Native 60/90Hz, 200Hz Local QTI Hexagon DSP Rotation + Mac-Offloaded Visual-Inertial 6DoF Position
+    /// + Always-On Concurrent Quest 3 Hand Tracking!).
+    void fullHdLoop() {
+        JNIEnv* env = nullptr;
+        if (vm_->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            LOGE("AttachCurrentThread failed for fullHdLoop");
+            return;
+        }
+
+        int32_t winW = 1920, winH = 1080;
+        if (!initWindowEGL(winW, winH)) {
+            LOGE("Native Full-HD EGL initialization failed");
+            vm_->DetachCurrentThread();
+            return;
+        }
+        if (!renderer_.init()) {
+            LOGE("GLRenderer init failed in Native Full-HD Office mode");
+            shutdownEGL();
+            vm_->DetachCurrentThread();
+            return;
+        }
+        for (int p = 0; p < dsw::kMaxSpatialPanels; ++p) {
+            GLuint tex = renderer_.createExternalVideoTexture();
+            workspace_.setPanelTexture(p, tex);
+            if (env && activityGlobal_ && onAttachSurfaceTexMethod_) {
+                env->CallVoidMethod(activityGlobal_, onAttachSurfaceTexMethod_, p, static_cast<jint>(tex));
+            }
+        }
+
+        // Exact physical optical waveguide horizontal half-FOV (~31.0 deg total H, 1:1 world-locked!)
+        constexpr float kHalfFovH = 15.50f * 3.14159265358979323846f / 180.0f;
+
+        auto tStart = std::chrono::steady_clock::now();
+        auto tPrevFrame = tStart;
+        auto tLastPoseLog = tStart;
+        bool initialRecenterDone = false;
+
+        while (running_.load()) {
+            if (env && activityGlobal_ && onUpdateVideoTexMethod_) {
+                env->CallVoidMethod(activityGlobal_, onUpdateVideoTexMethod_);
+            }
+
+            EGLint curW = 0, curH = 0;
+            eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &curW);
+            eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &curH);
+            if (curW > 0 && curH > 0) {
+                winW = curW;
+                winH = curH;
+            }
+
+            auto nowClock = std::chrono::steady_clock::now();
+            float dtSec = std::chrono::duration<float>(nowClock - tPrevFrame).count();
+            tPrevFrame = nowClock;
+            dtSec = std::clamp(dtSec, 0.004f, 0.06f);
+
+            // 1. Local 200Hz zero-drift orientation (<5ms latency, zero motion sickness!)
+            bool qtiReady = qtiValid_.load();
+            dsw::Quat headRot{0.0f, 0.0f, 0.0f, 1.0f};
+            if (qtiReady) {
+                std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+                headRot = headRotGl_;
+            }
+
+            // 2. Smoothly fuse Mac-offloaded 30Hz Visual-Inertial 6DoF world position
+            dsw::Vec3 headPos{0.0f, 0.0f, 0.0f};
+            bool ext6DoFActive = false;
+            {
+                std::lock_guard<std::mutex> elk(extPosMu_);
+                auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    nowClock - extHeadPosUpdated_
+                ).count();
+                if (extHeadPosValid_ && ageMs <= 1800) {
+                    float alpha = std::clamp(1.0f - std::exp(-dtSec * 18.0f), 0.12f, 0.60f);
+                    extHeadPosSmooth_ = extHeadPosSmooth_ + (extHeadPosTarget_ - extHeadPosSmooth_) * alpha;
+                    ext6DoFActive = true;
+                }
+                headPos = extHeadPosSmooth_ - extHeadPosOrigin_;
+            }
+
+            dsw::Vec3 fwd = dsw::normalize(dsw::rotateByQuat(headRot, {0.0f, 0.0f, -1.0f}));
+            float yaw = std::atan2(-fwd.x, -fwd.z);
+            float pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
+
+            bool wantRecenter = false;
+            if (!initialRecenterDone &&
+                (qtiReady || std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tStart).count() > 250)) {
+                initialRecenterDone = true;
+                recenterRequested_.store(false);
+                wantRecenter = true;
+            } else if (recenterRequested_.exchange(false)) {
+                wantRecenter = true;
+            }
+
+            if (wantRecenter) {
+                {
+                    std::lock_guard<std::mutex> elk(extPosMu_);
+                    extHeadPosOrigin_ = extHeadPosSmooth_;
+                }
+                headPos = {0.0f, 0.0f, 0.0f};
+                recenterEpoch_.fetch_add(1);
+                workspace_.resetDefaultLayout(headPos, yaw);
+                LOGI("Recentered Native 1080p Office workspace at yaw=%.1f deg (qti=%d res=%dx%d ext6DoF=%d)",
+                     yaw * 57.2958f, qtiReady ? 1 : 0, winW, winH, ext6DoFActive ? 1 : 0);
+            }
+
+            // 3. Advance Quest 3 Carry-While-Walking head follow before gaze & render!
+            workspace_.stepCarryFollow(headPos, yaw, dtSec);
+
+            int hitPanel = workspace_.updateGazeHover(headPos, fwd);
+            int carriedId = workspace_.carriedPanelId();
+            int focusPanel = (carriedId >= 0) ? carriedId : (hitPanel >= 0 ? hitPanel : workspace_.activePanelId());
+            latestGazedPanel_.store(focusPanel);
+
+            // 4. Snapshot latest hand overlay & evaluate exact 3D ray -> Quest 3 panel hot-zone!
+            dsw::HandOverlayData handOv{};
+            {
+                std::lock_guard<std::mutex> olk(handOvMu_);
+                auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    nowClock - handOvUpdated_
+                ).count();
+                if ((handOv_.count > 0 || handOv_.gesture == 6) && ageMs <= 450) {
+                    handOv = handOv_;
+                } else {
+                    handOv.interactionLocked = handOv_.interactionLocked;
+                    handOv.showChrome = handOv_.showChrome;
+                }
+            }
+
+            float aspect = static_cast<float>(winW) / static_cast<float>(std::max(1, winH));
+            float halfFovV = std::atan(std::tan(kHalfFovH) / aspect);
+            uint8_t hotZone = dsw::HOTZONE_NONE;
+            if (handOv.count > 0 && !handOv.interactionLocked) {
+                float ndcX = handOv.h0U * 2.0f - 1.0f;
+                float ndcY = handOv.h0V * 2.0f - 1.0f;
+                dsw::Vec3 rayLocal = dsw::normalize({
+                    ndcX * std::tan(kHalfFovH),
+                    ndcY * std::tan(halfFovV),
+                    -1.0f
+                });
+                dsw::Vec3 handRayDir = dsw::normalize(dsw::rotateByQuat(headRot, rayLocal));
+                hotZone = workspace_.updateHandHotZone(focusPanel, true, headPos, handRayDir);
+            } else {
+                workspace_.updateHandHotZone(-1, false, headPos, fwd);
+            }
+            latestHandHotZone_.store(hotZone);
+
+            {
+                std::lock_guard<std::mutex> hlk(headMu_);
+                headSnapshot_ = {headPos, yaw, pitch, hitPanel, ext6DoFActive};
+            }
+
+            updateStillnessWakeLock(env, qtiReady, wantRecenter, nowClock);
+
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tLastPoseLog).count() >= 1500) {
+                tLastPoseLog = nowClock;
+                LOGI("OFFICE_1080P POSE: res=%dx%d pos=(%.3f,%.3f,%.3f) ext6DoF=%d yaw=%.1f pitch=%.1f hover=%d zone=%u carry=%d lock=%d",
+                     winW, winH, headPos.x, headPos.y, headPos.z, ext6DoFActive ? 1 : 0,
+                     yaw * 57.2958f, pitch * 57.2958f, hitPanel, hotZone, carriedId,
+                     handOv.interactionLocked ? 1 : 0);
+            }
+
+            dsw::Mat4 viewMat = dsw::mat4InverseRigid(headPos, headRot);
+            dsw::Mat4 projMat = dsw::mat4ProjectionFromFov(-kHalfFovH, +kHalfFovH, +halfFovV, -halfFovV, 0.05f, 50.0f);
+
+            auto panels = workspace_.snapshot();
+            float timeSec = std::chrono::duration<float>(nowClock - tStart).count();
+            bool showChrome = handTrackingActive_.load() && !handOv.interactionLocked && handOv.showChrome;
+
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, winW, winH);
+            renderer_.renderEye(viewMat, projMat, panels, timeSec, showChrome);
+            if (handOv.count > 0 || handOv.gesture == 6) {
+                renderer_.renderHandOverlay(handOv, 0.0f, 1.0f, 0.0f, 1.0f, aspect, timeSec);
+            }
+            eglSwapBuffers(eglDisplay_, eglSurface_);
+        }
+
+        renderer_.shutdown();
+        shutdownEGL();
+        vm_->DetachCurrentThread();
+        LOGI("Native Single-Pass 1080p Office loop exited cleanly.");
     }
 
     void shutdownEGL() {
@@ -796,12 +1149,46 @@ private:
                     float pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
 
                     if (wantRecenter) {
+                        recenterEpoch_.fetch_add(1);
                         workspace_.resetDefaultLayout(headPos, yaw);
                         LOGI("Recentered 6DoF workspace at pos=(%.3f, %.3f, %.3f) yaw=%.1f deg (qtiReady=%d)",
                              headPos.x, headPos.y, headPos.z, yaw * 57.2958f, qtiReady ? 1 : 0);
                     }
 
+                    workspace_.stepCarryFollow(headPos, yaw, 1.0f / 60.0f);
                     int hitPanel = workspace_.updateGazeHover(headPos, fwd);
+                    int carriedId = workspace_.carriedPanelId();
+                    int focusPanel = (carriedId >= 0) ? carriedId : (hitPanel >= 0 ? hitPanel : workspace_.activePanelId());
+                    latestGazedPanel_.store(focusPanel);
+
+                    {
+                        dsw::HandOverlayData curOv{};
+                        {
+                            std::lock_guard<std::mutex> olk(handOvMu_);
+                            auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                nowFrameClock - handOvUpdated_
+                            ).count();
+                            if (handOv_.count > 0 && ageMs <= 450) {
+                                curOv = handOv_;
+                            } else {
+                                curOv.interactionLocked = handOv_.interactionLocked;
+                            }
+                        }
+                        uint8_t hz = dsw::HOTZONE_NONE;
+                        if (curOv.count > 0 && !curOv.interactionLocked) {
+                            constexpr float kHalfH = 15.50f * 3.14159265358979323846f / 180.0f;
+                            float tanH = std::tan(kHalfH);
+                            float tanV = tanH * (1080.0f / 1920.0f);
+                            float ndcX = curOv.h0U * 2.0f - 1.0f;
+                            float ndcY = curOv.h0V * 2.0f - 1.0f;
+                            dsw::Vec3 rayLocal = dsw::normalize({ndcX * tanH, ndcY * tanV, -1.0f});
+                            dsw::Vec3 handRayDir = dsw::normalize(dsw::rotateByQuat(stableHeadRot, rayLocal));
+                            hz = workspace_.updateHandHotZone(focusPanel, true, headPos, handRayDir);
+                        } else {
+                            workspace_.updateHandHotZone(-1, false, headPos, fwd);
+                        }
+                        latestHandHotZone_.store(hz);
+                    }
                     {
                         std::lock_guard<std::mutex> hlk(headMu_);
                         headSnapshot_ = {headPos, yaw, pitch, hitPanel, posOk};
@@ -903,8 +1290,11 @@ private:
                         auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - handOvUpdated_
                         ).count();
-                        if (handOv_.count > 0 && ageMs <= 450) {
+                        if ((handOv_.count > 0 || handOv_.gesture == 6) && ageMs <= 450) {
                             handOv = handOv_;
+                        } else {
+                            handOv.interactionLocked = handOv_.interactionLocked;
+                            handOv.showChrome = handOv_.showChrome;
                         }
                     }
                     projViews.resize(viewCountOut, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
@@ -1034,8 +1424,9 @@ private:
                             );
                         }
 
-                        renderer_.renderEye(viewMat, projMat, panels, timeSec);
-                        if (handOv.count > 0) {
+                        bool showChrome = handTrackingActive_.load() && !handOv.interactionLocked && handOv.showChrome;
+                        renderer_.renderEye(viewMat, projMat, panels, timeSec, showChrome);
+                        if (handOv.count > 0 || handOv.gesture == 6) {
                             if (splitFullHD) {
                                 float uMin = (i == 0) ? (-0.5f * kTileGuardPad) : (0.5f - 0.5f * kTileGuardPad);
                                 float uMax = (i == 0) ? (0.5f * (1.0f + kTileGuardPad)) : (1.0f + 0.5f * kTileGuardPad);
@@ -1112,13 +1503,21 @@ private:
             LOGW("ASENSOR_TYPE_GAME_ROTATION_VECTOR unavailable");
             return;
         }
+        const ASensor* linAcc = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_LINEAR_ACCELERATION);
         ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
         ASensorEventQueue* queue = ASensorManager_createEventQueue(sm, looper, 1, nullptr, nullptr);
         if (!queue) return;
 
         ASensorEventQueue_enableSensor(queue, gameRV);
         ASensorEventQueue_setEventRate(queue, gameRV, 5000); // 200Hz
-        LOGI("QTI Hexagon DSP GameRotationVector yaw stabilizer started (200Hz)");
+        if (linAcc) {
+            ASensorEventQueue_enableSensor(queue, linAcc);
+            ASensorEventQueue_setEventRate(queue, linAcc, 5000); // 200Hz
+        }
+        LOGI("QTI Hexagon DSP sensor pipeline started (GameRV=200Hz, LinAcc=%s)", linAcc ? "200Hz" : "N/A");
+
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        const dsw::Quat qGlFromEnu{-kInvSqrt2, 0.0f, 0.0f, kInvSqrt2};
 
         ASensorEvent ev[32];
         while (running_.load()) {
@@ -1137,9 +1536,11 @@ private:
                         }
                         // Verified on INMO Future: -Z_body is optical forward, ENU +Z is world UP
                         dsw::Quat qtiQ{qx, qy, qz, qw};
+                        dsw::Quat glRot = dsw::quatMultiply(qGlFromEnu, qtiQ);
                         {
                             std::lock_guard<std::mutex> qlk(qtiQuatMu_);
                             qtiQuat_ = qtiQ;
+                            headRotGl_ = glRot;
                         }
                         dsw::Vec3 fwdEnu = dsw::rotateByQuat(qtiQ, {0.0f, 0.0f, -1.0f});
                         float horiz = std::hypot(fwdEnu.x, fwdEnu.y);
@@ -1150,14 +1551,21 @@ private:
                         } else {
                             qtiHorizOk_.store(false);
                         }
+                    } else if (ev[i].type == ASENSOR_TYPE_LINEAR_ACCELERATION) {
+                        dsw::Vec3 bodyAcc{ev[i].data[0], ev[i].data[1], ev[i].data[2]};
+                        std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+                        dsw::Vec3 worldAcc = dsw::rotateByQuat(headRotGl_, bodyAcc);
+                        // Light 200Hz EMA smoothing to remove high-frequency piezo/step jitter before 30Hz VIO read
+                        linAccWorld_ = linAccWorld_ * 0.65f + worldAcc * 0.35f;
                     }
                 }
             }
         }
 
         ASensorEventQueue_disableSensor(queue, gameRV);
+        if (linAcc) ASensorEventQueue_disableSensor(queue, linAcc);
         ASensorManager_destroyEventQueue(sm, queue);
-        LOGI("QTI yaw stabilizer stopped cleanly.");
+        LOGI("QTI sensor pipeline stopped cleanly.");
     }
 
     // MARK: - Direct LAN Control & Video Stream Receiver (TCP 27300)
@@ -1258,6 +1666,11 @@ private:
                 std::lock_guard<std::mutex> olk(handOvMu_);
                 handOv_ = {};
             }
+            {
+                std::lock_guard<std::mutex> elk(extPosMu_);
+                extHeadPosValid_ = false;
+            }
+            workspace_.endCarry(-1);
             handTrackingActive_.store(false);
             if (env && activityGlobal_ && onSetHandTrackingMethod_) {
                 env->CallVoidMethod(activityGlobal_, onSetHandTrackingMethod_, JNI_FALSE, 0, 0);
@@ -1297,7 +1710,8 @@ private:
                 resp[2] = dsw::MSG_PONG;
                 resp[3] = static_cast<uint8_t>(head.hoveredPanel >= 0 ? head.hoveredPanel : 0xFF);
                 uint32_t pongFlags = (static_cast<uint32_t>(renderMode_.load()) & 0x1u)
-                    | ((workspace_.layoutMode() == dsw::WorkspaceLayoutMode::FlatWall ? 1u : 0u) << 1);
+                    | ((workspace_.layoutMode() == dsw::WorkspaceLayoutMode::FlatWall ? 1u : 0u) << 1)
+                    | ((head.valid6DoF ? 1u : 0u) << 2);
                 uint32_t respLen = 24;
                 std::memcpy(&resp[4], &pongFlags, 4);
                 std::memcpy(&resp[8], &respLen, 4);
@@ -1361,9 +1775,27 @@ private:
             case dsw::MSG_SET_RENDER_MODE: {
                 int reqMode = (flags & 0x1u) ? 1 : 0;
                 int prevMode = renderMode_.exchange(reqMode);
-                LOGI("SET_RENDER_MODE live switch %d -> %d (zero-disconnect FPGA mode change!)", prevMode, reqMode);
+                LOGI("SET_RENDER_MODE request %d -> %d (%s)",
+                     prevMode, reqMode,
+                     reqMode == 0 ? "Native 1080p Office + Mac VIO 6DoF" : "OpenXR Stereo 3D 6DoF");
                 if (reqMode != prevMode && env && activityGlobal_ && onRequestRenderModeMethod_) {
                     env->CallVoidMethod(activityGlobal_, onRequestRenderModeMethod_, static_cast<jint>(reqMode));
+                }
+                break;
+            }
+            case dsw::MSG_PANEL_CARRY: {
+                if (flags == 1) {
+                    LOGI("PANEL_CARRY BEGIN panel=%u (attached to walking head pose)", panelId);
+                    workspace_.beginCarry(panelId, head.pos, head.yaw);
+                } else if (flags == 2 && payload.size() >= 12) {
+                    float dx = 0, dy = 0, dz = 0;
+                    std::memcpy(&dx, &payload[0], 4);
+                    std::memcpy(&dy, &payload[4], 4);
+                    std::memcpy(&dz, &payload[8], 4);
+                    workspace_.updateCarryOffset(panelId, dx, dy, dz, head.pos);
+                } else {
+                    LOGI("PANEL_CARRY END panel=%u (anchored in 6DoF world)", panelId);
+                    workspace_.endCarry(panelId);
                 }
                 break;
             }
@@ -1471,7 +1903,10 @@ private:
                     dsw::HandOverlayData ov{};
                     ov.count = static_cast<int>(payload[0]);
                     ov.gesture = static_cast<int>(payload[1]);
+                    ov.targetPanel = (payload[2] < 4) ? static_cast<int>(payload[2]) : -1;
                     ov.progress = static_cast<float>(payload[3]) / 100.0f;
+                    ov.interactionLocked = (flags & 0x1u) != 0;
+                    ov.showChrome = (flags & 0x2u) != 0;
                     std::memcpy(&ov.h0U, &payload[4], 4);
                     std::memcpy(&ov.h0V, &payload[8], 4);
                     std::memcpy(&ov.h0Pinch, &payload[12], 4);
@@ -1481,6 +1916,32 @@ private:
                     std::lock_guard<std::mutex> olk(handOvMu_);
                     handOv_ = ov;
                     handOvUpdated_ = std::chrono::steady_clock::now();
+                }
+                break;
+            case dsw::MSG_EXTERNAL_HEAD_POS:
+                if (payload.size() >= 16) {
+                    float px = 0, py = 0, pz = 0, conf = 0;
+                    std::memcpy(&px, &payload[0], 4);
+                    std::memcpy(&py, &payload[4], 4);
+                    std::memcpy(&pz, &payload[8], 4);
+                    std::memcpy(&conf, &payload[12], 4);
+                    if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz)) {
+                        dsw::Vec3 clamped{
+                            std::clamp(px, -5.0f, 5.0f),
+                            std::clamp(py, -2.5f, 2.5f),
+                            std::clamp(pz, -5.0f, 5.0f)
+                        };
+                        bool valid = (flags & 0x1u) != 0 && conf > 0.05f;
+                        bool resetOrig = (flags & 0x2u) != 0;
+                        std::lock_guard<std::mutex> elk(extPosMu_);
+                        if (resetOrig || !extHeadPosValid_) {
+                            extHeadPosOrigin_ = clamped - (extHeadPosSmooth_ - extHeadPosOrigin_);
+                            extHeadPosSmooth_ = clamped;
+                        }
+                        extHeadPosTarget_ = clamped;
+                        extHeadPosValid_ = valid;
+                        extHeadPosUpdated_ = std::chrono::steady_clock::now();
+                    }
                 }
                 break;
             default:
@@ -1501,7 +1962,20 @@ private:
     std::atomic<float> qtiYawRad_{0.0f};
     std::mutex qtiQuatMu_;
     dsw::Quat  qtiQuat_{0.0f, 0.0f, 0.0f, 1.0f};
+    dsw::Quat  headRotGl_{0.0f, 0.0f, 0.0f, 1.0f};
+    dsw::Vec3  linAccWorld_{0.0f, 0.0f, 0.0f};
     dsw::Quat  stillAnchorQti_{0.0f, 0.0f, 0.0f, 1.0f};
+
+    std::mutex extPosMu_;
+    dsw::Vec3  extHeadPosTarget_{0.0f, 0.0f, 0.0f};
+    dsw::Vec3  extHeadPosSmooth_{0.0f, 0.0f, 0.0f};
+    dsw::Vec3  extHeadPosOrigin_{0.0f, 0.0f, 0.0f};
+    bool       extHeadPosValid_ = false;
+    std::chrono::steady_clock::time_point extHeadPosUpdated_{};
+    std::atomic<uint32_t> recenterEpoch_{1};
+    std::atomic<int>      latestGazedPanel_{0};
+    std::atomic<uint8_t>  latestHandHotZone_{dsw::HOTZONE_NONE};
+    ANativeWindow*        nativeWindow_ = nullptr;
     std::chrono::steady_clock::time_point lastMotionTime_{};
     bool  stillAnchorValid_ = false;
     bool  screenKeepOnActive_ = true;
@@ -1608,7 +2082,7 @@ Java_dev_dsworkspace_spatial_SpatialActivity_nativeNotifyVideoReady(
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_dsworkspace_spatial_SpatialActivity_nativeSendHandCameraFrame(
-    JNIEnv* env, jobject, jint width, jint height, jint rotationDeg, jbyteArray jpegArr
+    JNIEnv* env, jobject, jint width, jint height, jint rotationDeg, jlong timestampUs, jfloat focalNorm, jbyteArray jpegArr
 ) {
     if (!jpegArr) return;
     jsize len = env->GetArrayLength(jpegArr);
@@ -1619,6 +2093,8 @@ Java_dev_dsworkspace_spatial_SpatialActivity_nativeSendHandCameraFrame(
         static_cast<int>(width),
         static_cast<int>(height),
         static_cast<int>(rotationDeg),
+        static_cast<int64_t>(timestampUs),
+        static_cast<float>(focalNorm),
         reinterpret_cast<const uint8_t*>(ptr),
         static_cast<size_t>(len)
     );

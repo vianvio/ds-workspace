@@ -33,6 +33,7 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.util.Range;
 import android.util.Size;
+import android.util.SizeF;
 import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -80,7 +81,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     private native void nativeStop();
     private native void nativeRecenter();
     private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
-    private native void nativeSendHandCameraFrame(int width, int height, int rotationDeg, byte[] jpegBytes);
+    private native void nativeSendHandCameraFrame(int width, int height, int rotationDeg, long timestampUs, float focalNorm, byte[] jpegBytes);
     private native void nativeOnHandCameraClosed();
 
     private final PanelDecoderSlot[] decoderSlots = new PanelDecoderSlot[MAX_PANELS];
@@ -113,9 +114,18 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
         holder.setFormat(PixelFormat.RGBA_8888);
         holder.addCallback(this);
         setContentView(surfaceView);
+        applyPreferredRefreshRate();
 
         Log.i(TAG_XR, "SpatialActivity onCreate — renderMode=" + renderMode
-                + (renderMode == RENDER_MODE_FULL_HD ? " (Full-HD 1920x1080)" : " (OpenXR 6DoF Stereo)"));
+                + (renderMode == RENDER_MODE_FULL_HD ? " (Native 1080p Office + Mac 6DoF)" : " (OpenXR Stereo 3D 6DoF)"));
+    }
+
+    private void applyPreferredRefreshRate() {
+        try {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredRefreshRate = (renderMode == RENDER_MODE_FULL_HD) ? 90.0f : 60.0f;
+            getWindow().setAttributes(lp);
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -182,14 +192,26 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i(TAG_XR, "SurfaceView destroyed");
         activeSurface = null;
+        if (renderMode == RENDER_MODE_FULL_HD && engineStarted) {
+            stopEngineCleanly();
+        }
     }
 
     private void startEngineIfReady() {
         if (!isResumed || engineStarted) return;
-        engineStarted = true;
-        Log.i(TAG_XR, "Starting Unified OpenXR SixDof Engine (mode=" + renderMode
-                + (renderMode == RENDER_MODE_FULL_HD ? ": True 6DoF Full-HD 1920x1080)" : ": True 6DoF Stereo 3D)"));
-        nativeStart(getApplicationContext(), null, renderMode);
+        if (renderMode == RENDER_MODE_FULL_HD) {
+            if (activeSurface == null || !activeSurface.isValid()) {
+                Log.i(TAG_XR, "Native 1080p Office mode waiting for SurfaceView creation...");
+                return;
+            }
+            engineStarted = true;
+            Log.i(TAG_XR, "Starting Native Single-Pass 1920x1080 Office Engine (0px seam + Mac VIO 6DoF)");
+            nativeStart(getApplicationContext(), activeSurface, RENDER_MODE_FULL_HD);
+        } else {
+            engineStarted = true;
+            Log.i(TAG_XR, "Starting OpenXR SixDof Stereo 3D Engine (960x1080x2 Half-SBS)");
+            nativeStart(getApplicationContext(), null, RENDER_MODE_OPENXR_6DOF);
+        }
     }
 
     private void stopEngineCleanly() {
@@ -279,13 +301,20 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
         audioPlayer.enqueuePcm(pcmData);
     }
 
-    /** Called from native engine when Mac toggles True 6DoF Full-HD (0) vs Stereo 3D (1) live in-place. */
+    /** Called from native engine when Mac switches between Native 1080p Office (0) and OpenXR Stereo 3D (1). */
     public void onNativeRequestRenderMode(int newMode) {
         final int target = (newMode == RENDER_MODE_OPENXR_6DOF) ? RENDER_MODE_OPENXR_6DOF : RENDER_MODE_FULL_HD;
         runOnUiThread(() -> {
+            if (renderMode == target) return;
             renderMode = target;
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(PREF_RENDER_MODE, target).apply();
-            Log.i(TAG_XR, "Saved live renderMode preference -> " + target);
+            applyPreferredRefreshRate();
+            Log.i(TAG_XR, "Switching render engine cleanly -> mode=" + target
+                    + (target == RENDER_MODE_FULL_HD ? " (Native 1080p Office)" : " (OpenXR Stereo 3D)"));
+            if (isResumed) {
+                stopEngineCleanly();
+                startEngineIfReady();
+            }
         });
     }
 
@@ -627,6 +656,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
         private ImageReader reader;
         private boolean active = false;
         private int sensorOrientation = 0;
+        private float focalNorm = 0.4811f;
         private long minIntervalMs = 50;
         private int jpegQuality = 55;
         private long lastEmitMs = 0;
@@ -702,6 +732,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
 
                 String chosenId = ids[0];
                 int orient = 0;
+                float fNorm = 0.4811f;
                 Range<Integer> bestFps = null;
                 for (String id : ids) {
                     CameraCharacteristics cc = cm.getCameraCharacteristics(id);
@@ -710,6 +741,11 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
                         chosenId = id;
                         Integer so = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
                         orient = (so != null) ? so : 0;
+                        float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                        SizeF physSize = cc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                        if (focals != null && focals.length > 0 && physSize != null && physSize.getWidth() > 0.5f) {
+                            fNorm = focals[0] / physSize.getWidth();
+                        }
                         Range<Integer>[] ranges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
                         if (ranges != null) {
                             for (Range<Integer> r : ranges) {
@@ -742,6 +778,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
                         return;
                     }
                     sensorOrientation = orient;
+                    focalNorm = fNorm;
                     reader = newReader;
                     if (nv21Buf == null || nv21Buf.length != CAP_W * CAP_H * 3 / 2) {
                         nv21Buf = new byte[CAP_W * CAP_H * 3 / 2];
@@ -837,7 +874,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
             try { if (d != null) d.close(); } catch (Exception ignored) {}
             try { if (r != null) r.close(); } catch (Exception ignored) {}
             Log.i(TAG_CAM, "HandCameraStreamer stopped and camera released cleanly.");
-            if (d != null && !stillActive && engineStarted) {
+            if (d != null && !stillActive && engineStarted && renderMode == RENDER_MODE_OPENXR_6DOF) {
                 nativeOnHandCameraClosed();
             }
         }
@@ -848,8 +885,11 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
                 img = r.acquireLatestImage();
                 if (img == null) return;
                 long nowMs = SystemClock.elapsedRealtime();
+                long tsUs = img.getTimestamp() / 1000L;
+                if (tsUs <= 0) tsUs = SystemClock.elapsedRealtimeNanos() / 1000L;
                 int q;
                 int rot;
+                float fNorm;
                 byte[] nv21;
                 synchronized (lock) {
                     if (!active) return;
@@ -857,6 +897,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
                     lastEmitMs = nowMs;
                     q = jpegQuality;
                     rot = sensorOrientation;
+                    fNorm = focalNorm;
                     nv21 = nv21Buf;
                 }
                 int w = img.getWidth();
@@ -869,7 +910,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
                 yuv.compressToJpeg(new Rect(0, 0, w, h), q, jpegOut);
                 byte[] jpegBytes = jpegOut.toByteArray();
                 if (jpegBytes.length > 0) {
-                    nativeSendHandCameraFrame(w, h, rot, jpegBytes);
+                    nativeSendHandCameraFrame(w, h, rot, tsUs, fNorm, jpegBytes);
                     streamedCount++;
                     if (streamedCount == 1 || (streamedCount % 200 == 0)) {
                         Log.i(TAG_CAM, "Streamed hand frame #" + streamedCount + ": " + w + "x" + h

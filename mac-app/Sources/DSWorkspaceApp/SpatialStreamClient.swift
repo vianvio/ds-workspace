@@ -73,7 +73,7 @@ final class SpatialStreamClient {
         }
         if reconnectTimer != nil { return }
         let t = DispatchSource.makeTimerSource(queue: ctrlQueue)
-        t.schedule(deadline: .now() + .seconds(4), repeating: .seconds(4))
+        t.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         t.setEventHandler { [weak self] in
             guard let self, self.autoReconnectEnabled, !self.isConnected else { return }
             self.connectSync(glassesHost: self.lastHost, adbSerial: self.lastSerial, silentIfUnavailable: true)
@@ -353,9 +353,41 @@ final class SpatialStreamClient {
     }
 
     func sendRenderMode(_ mode: SpatialProtocol.RenderMode) {
-        // Unified OpenXR SixDof engine switches FPGA display mode live via xrSetBinocularDisplayModeINMO
-        // with zero disconnect or session restart.
+        // Mode 0 = Native Single-Pass 1080p Office + Mac VIO 6DoF; Mode 1 = OpenXR Stereo 3D 6DoF.
+        // Switching modes cleanly restarts the glasses render engine; auto-reconnect reattaches automatically.
         let pkt = SpatialProtocol.setRenderModePacket(mode: mode, seq: nextSeq())
+        sendControlPacket(pkt)
+    }
+
+    func sendPanelCarry(
+        panelId: UInt8,
+        phase: SpatialProtocol.PanelCarryPhase,
+        dxRight: Float = 0,
+        dyUp: Float = 0,
+        dzDepth: Float = 0
+    ) {
+        let pkt = SpatialProtocol.panelCarryPacket(
+            panelId: panelId,
+            phase: phase,
+            dxRight: dxRight,
+            dyUp: dyUp,
+            dzDepth: dzDepth,
+            seq: nextSeq()
+        )
+        sendControlPacket(pkt)
+    }
+
+    func sendExternalHeadPos(
+        x: Float,
+        y: Float,
+        z: Float,
+        confidence: Float,
+        valid: Bool = true,
+        resetOrigin: Bool = false
+    ) {
+        let pkt = SpatialProtocol.externalHeadPosPacket(
+            x: x, y: y, z: z, confidence: confidence, valid: valid, resetOrigin: resetOrigin, seq: nextSeq()
+        )
         sendControlPacket(pkt)
     }
 

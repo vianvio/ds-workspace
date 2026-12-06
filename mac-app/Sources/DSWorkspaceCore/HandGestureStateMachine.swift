@@ -1,16 +1,24 @@
 import Foundation
 
-/// Pure, deterministic first-person AR hand gesture state machine.
-/// Converts normalized 2D hand landmarks (from Apple Vision `VNDetectHumanHandPoseRequest` on the
-/// INMO Future 16MP first-person camera) into smooth 6DoF spatial panel commands and AR HUD overlay state.
+/// Pure, deterministic Meta Quest 3-style first-person AR hand gesture state machine.
 ///
-/// Gestures (strictly decoupled, one unambiguous gesture per axis):
-///   1. Single-hand Thumb+Index Pinch Drag (`🤏`): PURE smooth XY 3D movement locked to the active panel
-///      (1:1 visually coupled to the AR hand ring, zero fighting Z-depth foreshortening, with 220ms
-///      occlusion grace hold so brief detection drops never switch or drop the grabbed screen).
-///   2. Two-hand Simultaneous Pinch Zoom (`🤏🤏`): smoothly scale the locked 6DoF panel larger/smaller by
-///      spreading or bringing both pinched hands together.
-///   3. Open-Palm Steady Hold (`🖐️`, ~1.0s centered): charge circular HUD ring and recenter all 6DoF panels.
+/// Always-on Spatial Window Interaction Model:
+///   1. **Gaze + Bottom Grab Bar Pinch (`HOTZONE_BOTTOM_MOVE`)**:
+///      Grab the glowing Quest 3 pill below the gazed window to move it smoothly in 3D AND
+///      **carry it while walking** (`carryBegin` -> `carryUpdate` -> `carryEnd`), keeping it
+///      floating in front of you as you stand up, turn, or walk across the room, then anchoring
+///      it into 6DoF world space on release!
+///   2. **Gaze + Corner / Border Pinch (`HOTZONE_CORNER_*` / `HOTZONE_BORDER_*`)**:
+///      Grab any highlighted corner L-bracket or side/top border and drag outward/inward to
+///      smoothly scale the window larger or smaller.
+///   3. **Safe Interior (`HOTZONE_NONE`)**:
+///      Hovering or gesturing over the center of a window never hijacks or drags it accidentally.
+///   4. **Specific Gesture Mode Switching**:
+///      - **Single-Hand Open Palm Steady Hold (`🖐️`, ~0.85s centered)**: toggles
+///        `Spatial Edit Mode` ↔ `View Lock Mode` (disables all window grabs while typing/reading).
+///      - **Two-Hand Open Palm Steady Hold (`🖐️🖐️`, ~0.80s)**: summons & recenters all spatial
+///        windows cleanly in front of your current standing/walking position!
+///   5. **Two-Hand Simultaneous Pinch (`🤏🤏`, when unlocked)**: quick global scale shortcut.
 public final class HandGestureStateMachine {
     public struct Point2D: Equatable {
         public var x: Float
@@ -57,6 +65,10 @@ public final class HandGestureStateMachine {
 
     public enum Action: Equatable {
         case transform(panelId: UInt8, dxRight: Float, dyUp: Float, dzDepth: Float, scaleFactor: Float)
+        case carryBegin(panelId: UInt8)
+        case carryUpdate(panelId: UInt8, dxRight: Float, dyUp: Float, dzDepth: Float)
+        case carryEnd(panelId: UInt8)
+        case interactionLockChanged(locked: Bool)
         case recenter
     }
 
@@ -72,27 +84,29 @@ public final class HandGestureStateMachine {
         public var pinchEngageRatio: Float = 0.26
         public var pinchReleaseRatio: Float = 0.44
         public var pinchEngageFrames: Int = 2
-        /// Hold active pinch lock through brief Vision occlusion/blur dropouts (seconds).
+        /// Hold active pinch/carry lock through brief Vision occlusion/blur dropouts (seconds).
         public var holdGraceSeconds: Double = 0.28
         /// Hold hovering hand cursor briefly across 1..3 motion-blur frames to eliminate ring flicker.
         public var hoverGraceSeconds: Double = 0.14
+        /// Sticky grace window so slight fingertip shift while closing a pinch on a hot-zone still triggers it.
+        public var hotZoneLatchSeconds: Double = 0.22
         public var positionSmoothAlpha: Float = 0.55
         public var depthSmoothAlpha: Float = 0.24
         public var spanSmoothAlpha: Float = 0.42
         /// 1:1 visual coupling with the AR hand ring at default 1.85m screen distance (`31°` H / `17.7°` V FoV).
         public var dragGainX: Float = 1.80
         public var dragGainY: Float = 1.05
-        /// Disabled by default: 2D wide-angle foreshortening during lateral drag makes monocular palmScale
-        /// Z-depth fight XY dragging. Keep single-hand pinch purely XY for rock-solid manipulation.
-        public var enableSingleHandDepth: Bool = false
-        public var depthGainZ: Float = 1.20
-        public var depthDeadzoneLog: Float = 0.055
+        /// Gain mapping outward corner/border drag (normalized Vision units) to log-scale factor.
+        public var cornerResizeGain: Float = 3.20
         public var dragDeadzoneMeters: Float = 0.003
-        public var scaleDeadzone: Float = 0.010
+        public var scaleDeadzone: Float = 0.008
         public var minTwoHandSpan: Float = 0.08
-        public var openPalmHoldSeconds: Double = 1.00
-        public var openPalmCooldownSeconds: Double = 2.80
-        public var openPalmMaxMovePerFrame: Float = 0.032
+        /// Single-hand open palm hold duration -> toggles Spatial Edit ↔ View Lock mode.
+        public var modeToggleHoldSeconds: Double = 0.85
+        /// Two-hand open palm hold duration -> summons & recenters all windows to current pose.
+        public var twoPalmRecenterHoldSeconds: Double = 0.80
+        public var gestureCooldownSeconds: Double = 2.20
+        public var openPalmMaxMovePerFrame: Float = 0.036
 
         public init() {}
     }
@@ -112,44 +126,76 @@ public final class HandGestureStateMachine {
 
     private enum Mode {
         case idle
-        case singlePinchDrag(handId: Int, panelId: UInt8, anchorPos: Point2D, anchorScale: Float)
+        case carryPanel(handId: Int, panelId: UInt8, anchorPos: Point2D)
+        case cornerResize(handId: Int, panelId: UInt8, zone: SpatialProtocol.PanelHotZone, anchorPos: Point2D)
         case twoHandScale(handAId: Int, handBId: Int, panelId: UInt8, anchorSpan: Float)
     }
 
     public var config: Config
+    public private(set) var interactionLocked: Bool = false
+
     private var nextTrackId: Int = 1
     private var tracked: [TrackedHand] = []
     private var mode: Mode = .idle
 
-    // Open-palm steady hold state
-    private var openPalmStartTime: Double?
-    private var openPalmAnchor: Point2D?
+    // Sticky hot-zone latch to absorb fingertip dip while closing thumb+index onto a handle
+    private var latchedHotZone: SpatialProtocol.PanelHotZone = .none
+    private var latchedPanelId: UInt8 = 0
+    private var latchedHotZoneTime: Double = -100.0
+
+    // Single-hand open-palm (Mode Toggle) & Two-hand open-palm (Recenter) hold timers
+    private var singlePalmStartTime: Double?
+    private var singlePalmAnchor: Point2D?
+    private var twoPalmStartTime: Double?
+    private var twoPalmAnchors: (Point2D, Point2D)?
+    private var lastModeToggleTime: Double = -100.0
     private var lastRecenterTime: Double = -100.0
+    private var lockFeedbackUntil: Double = -100.0
 
     public init(config: Config = Config()) {
         self.config = config
     }
 
+    public func setInteractionLocked(_ locked: Bool) {
+        interactionLocked = locked
+        if locked {
+            mode = .idle
+        }
+    }
+
     public func reset() {
         tracked.removeAll()
         mode = .idle
-        openPalmStartTime = nil
-        openPalmAnchor = nil
+        latchedHotZone = .none
+        latchedHotZoneTime = -100.0
+        singlePalmStartTime = nil
+        singlePalmAnchor = nil
+        twoPalmStartTime = nil
+        twoPalmAnchors = nil
     }
 
-    /// Processes one frame of detected hands (`0..2` hands) at monotonic `timestamp` (seconds)
-    /// and returns any 6DoF spatial actions plus the live AR HUD overlay state.
+    /// Processes one frame of detected hands (`0..2` hands) at monotonic `timestamp` (seconds),
+    /// using the glasses-computed Quest 3 `hotZone` on `preferredPanelId`, and returns spatial
+    /// actions plus the live AR HUD overlay state.
     public func step(
         hands rawHands: [HandSample],
         timestamp: Double,
-        preferredPanelId: UInt8
+        preferredPanelId: UInt8,
+        hotZone: SpatialProtocol.PanelHotZone = .bottomMove
     ) -> StepOutput {
-        // Filter out tiny background noise hands or low-confidence detections
         let validHands = rawHands
             .filter { $0.palmScale >= config.minPalmScale && $0.confidence >= 0.28 }
             .prefix(2)
 
         updateTrackedHands(Array(validHands), timestamp: timestamp)
+
+        if hotZone != .none {
+            latchedHotZone = hotZone
+            latchedPanelId = preferredPanelId
+            latchedHotZoneTime = timestamp
+        } else if (timestamp - latchedHotZoneTime) > config.hotZoneLatchSeconds {
+            latchedHotZone = .none
+        }
 
         var actions: [Action] = []
         var gesture: SpatialProtocol.HandOverlayGesture = tracked.isEmpty ? .none : .hover
@@ -158,10 +204,20 @@ public final class HandGestureStateMachine {
 
         let pinchedHands = tracked.filter { $0.isPinched }
 
-        if pinchedHands.count >= 2 {
-            // Cancel open-palm charge whenever pinching
-            openPalmStartTime = nil
-            openPalmAnchor = nil
+        // Helper to cleanly exit carry mode whenever releasing or switching gesture
+        func releaseCarryIfNeeded() {
+            if case .carryPanel(_, let pid, _) = mode {
+                actions.append(.carryEnd(panelId: pid))
+            }
+            mode = .idle
+        }
+
+        if !interactionLocked && pinchedHands.count >= 2 {
+            // Two-hand simultaneous pinch zoom shortcut (always works when unlocked!)
+            singlePalmStartTime = nil
+            singlePalmAnchor = nil
+            twoPalmStartTime = nil
+            twoPalmAnchors = nil
 
             let h0 = pinchedHands[0]
             let h1 = pinchedHands[1]
@@ -186,137 +242,194 @@ public final class HandGestureStateMachine {
                         mode = .twoHandScale(handAId: h0.id, handBId: h1.id, panelId: pid, anchorSpan: prevSpan)
                     }
                 }
-            case .singlePinchDrag(_, let pid, _, _):
-                // Preserve the panel the user was already holding!
+            case .carryPanel(_, let pid, _):
+                actions.append(.carryEnd(panelId: pid))
                 targetPanel = pid
-                mode = .twoHandScale(
-                    handAId: h0.id,
-                    handBId: h1.id,
-                    panelId: pid,
-                    anchorSpan: max(config.minTwoHandSpan, rawSpan)
-                )
+                mode = .twoHandScale(handAId: h0.id, handBId: h1.id, panelId: pid, anchorSpan: max(config.minTwoHandSpan, rawSpan))
+            case .cornerResize(_, let pid, _, _):
+                targetPanel = pid
+                mode = .twoHandScale(handAId: h0.id, handBId: h1.id, panelId: pid, anchorSpan: max(config.minTwoHandSpan, rawSpan))
             case .idle, .twoHandScale:
                 targetPanel = preferredPanelId
-                mode = .twoHandScale(
-                    handAId: h0.id,
-                    handBId: h1.id,
-                    panelId: preferredPanelId,
-                    anchorSpan: max(config.minTwoHandSpan, rawSpan)
-                )
+                mode = .twoHandScale(handAId: h0.id, handBId: h1.id, panelId: preferredPanelId, anchorSpan: max(config.minTwoHandSpan, rawSpan))
             }
-        } else if pinchedHands.count == 1 {
-            openPalmStartTime = nil
-            openPalmAnchor = nil
+        } else if !interactionLocked && pinchedHands.count == 1 {
+            singlePalmStartTime = nil
+            singlePalmAnchor = nil
+            twoPalmStartTime = nil
+            twoPalmAnchors = nil
 
             let h = pinchedHands[0]
-            gesture = .pinchDrag
-
             switch mode {
-            case .singlePinchDrag(let hid, let pid, let anchorPos, let anchorScale) where hid == h.id:
+            case .carryPanel(let hid, let pid, let anchorPos) where hid == h.id:
                 targetPanel = pid
-                if h.isOccluded {
-                    // Hold panel lock steadily during brief 1..4 frame occlusion without moving or dropping
-                    mode = .singlePinchDrag(handId: hid, panelId: pid, anchorPos: anchorPos, anchorScale: anchorScale)
-                } else {
-                    let dxMeters = (h.smoothedPinch.x - anchorPos.x) * config.dragGainX
-                    let dyMeters = (h.smoothedPinch.y - anchorPos.y) * config.dragGainY
-
-                    var emitDx: Float = 0
-                    var emitDy: Float = 0
-                    var emitDz: Float = 0
-                    var newAnchorPos = anchorPos
-                    var newAnchorScale = anchorScale
-
-                    if hypot(dxMeters, dyMeters) >= config.dragDeadzoneMeters {
-                        emitDx = max(-0.16, min(0.16, dxMeters))
-                        emitDy = max(-0.12, min(0.12, dyMeters))
-                        newAnchorPos = h.smoothedPinch
+                gesture = .pinchDrag
+                if !h.isOccluded {
+                    let dxRaw = (h.smoothedPinch.x - anchorPos.x) * config.dragGainX
+                    let dyRaw = (h.smoothedPinch.y - anchorPos.y) * config.dragGainY
+                    let dx = abs(dxRaw) >= config.dragDeadzoneMeters ? max(-0.22, min(0.22, dxRaw)) : 0.0
+                    let dy = abs(dyRaw) >= config.dragDeadzoneMeters ? max(-0.16, min(0.16, dyRaw)) : 0.0
+                    var nextAnchor = anchorPos
+                    if dx != 0 || dy != 0 {
+                        nextAnchor = h.smoothedPinch
+                        actions.append(.carryUpdate(panelId: pid, dxRight: dx, dyUp: dy, dzDepth: 0))
                     }
+                    mode = .carryPanel(handId: hid, panelId: pid, anchorPos: nextAnchor)
+                }
 
-                    if config.enableSingleHandDepth {
-                        let logScaleRatio = logf(max(0.02, anchorScale) / max(0.02, h.smoothedScale))
-                        if abs(logScaleRatio) >= config.depthDeadzoneLog {
-                            emitDz = max(-0.15, min(0.15, logScaleRatio * config.depthGainZ))
-                            newAnchorScale = h.smoothedScale
-                        }
+            case .cornerResize(let hid, let pid, let zone, let anchorPos) where hid == h.id:
+                targetPanel = pid
+                gesture = .twoHandScale
+                if !h.isOccluded {
+                    let dpx = h.smoothedPinch.x - anchorPos.x
+                    let dpy = h.smoothedPinch.y - anchorPos.y
+                    let (ox, oy) = outwardUnitVector(for: zone)
+                    let outward = dpx * ox + dpy * oy
+                    let rawScale = exp(outward * config.cornerResizeGain)
+                    if abs(rawScale - 1.0) >= config.scaleDeadzone {
+                        let clamped = max(0.92, min(1.09, rawScale))
+                        actions.append(.transform(panelId: pid, dxRight: 0, dyUp: 0, dzDepth: 0, scaleFactor: clamped))
+                        mode = .cornerResize(handId: hid, panelId: pid, zone: zone, anchorPos: h.smoothedPinch)
                     }
-
-                    if emitDx != 0 || emitDy != 0 || emitDz != 0 {
-                        actions.append(.transform(
-                            panelId: pid,
-                            dxRight: emitDx,
-                            dyUp: emitDy,
-                            dzDepth: emitDz,
-                            scaleFactor: 1.0
-                        ))
-                    }
-                    mode = .singlePinchDrag(handId: hid, panelId: pid, anchorPos: newAnchorPos, anchorScale: newAnchorScale)
                 }
 
             case .twoHandScale(_, _, let pid, _):
-                // Smoothly downgrade from 2-hand scale to 1-hand drag on the SAME panel without jumping
+                // Downgrading from two-hand scale to single pinch -> settle back to idle cleanly
                 targetPanel = pid
-                mode = .singlePinchDrag(
-                    handId: h.id,
-                    panelId: pid,
-                    anchorPos: h.smoothedPinch,
-                    anchorScale: h.smoothedScale
-                )
+                mode = .idle
+                gesture = .hover
 
-            case .idle, .singlePinchDrag:
-                targetPanel = preferredPanelId
-                mode = .singlePinchDrag(
-                    handId: h.id,
-                    panelId: preferredPanelId,
-                    anchorPos: h.smoothedPinch,
-                    anchorScale: h.smoothedScale
-                )
+            case .idle, .carryPanel, .cornerResize:
+                releaseCarryIfNeeded()
+                let effectiveZone = (hotZone != .none) ? hotZone : latchedHotZone
+                let effectivePanel = (hotZone != .none) ? preferredPanelId : latchedPanelId
+
+                if effectiveZone == .bottomMove {
+                    // Quest 3 Bottom Grab Bar -> attach panel for smooth dragging AND carry-while-walking!
+                    targetPanel = effectivePanel
+                    gesture = .pinchDrag
+                    mode = .carryPanel(handId: h.id, panelId: effectivePanel, anchorPos: h.smoothedPinch)
+                    actions.append(.carryBegin(panelId: effectivePanel))
+                } else if effectiveZone.isResizeZone {
+                    // Quest 3 Corner / Border Resize Handle -> lock corner resize mode!
+                    targetPanel = effectivePanel
+                    gesture = .twoHandScale
+                    mode = .cornerResize(handId: h.id, panelId: effectivePanel, zone: effectiveZone, anchorPos: h.smoothedPinch)
+                } else {
+                    // Interior / empty space -> ignore accidental pinches so reading & typing stay undisturbed!
+                    mode = .idle
+                    gesture = .hover
+                }
             }
         } else {
-            mode = .idle
-            // Check Open-Palm Steady Hold -> Recenter (requires 1 visible open palm held steady near center)
-            if tracked.count == 1,
-               let h = tracked.first,
-               !h.isOccluded,
-               h.isOpenPalm,
-               h.smoothedScale >= 0.10,
-               h.palmCenter.x >= 0.24 && h.palmCenter.x <= 0.76,
-               h.palmCenter.y >= 0.26 && h.palmCenter.y <= 0.78,
-               (timestamp - lastRecenterTime) >= config.openPalmCooldownSeconds {
-                if let startT = openPalmStartTime, let anchor = openPalmAnchor {
-                    if h.palmCenter.distance(to: anchor) > config.openPalmMaxMovePerFrame * 2.4 {
-                        // Hand moved too much -> restart hold timer cleanly
-                        openPalmStartTime = timestamp
-                        openPalmAnchor = h.palmCenter
-                        gesture = .openPalmRecenter
+            // Zero active pinches (or interactionLocked) -> drop any carried panel into world space!
+            releaseCarryIfNeeded()
+
+            // Check 1: Two-Hand Open Palm Steady Hold -> Summon & Recenter All Windows!
+            if tracked.count == 2,
+               !tracked[0].isOccluded, !tracked[1].isOccluded,
+               tracked[0].isOpenPalm, tracked[1].isOpenPalm,
+               tracked[0].smoothedScale >= 0.085, tracked[1].smoothedScale >= 0.085,
+               (timestamp - lastRecenterTime) >= config.gestureCooldownSeconds {
+                singlePalmStartTime = nil
+                singlePalmAnchor = nil
+                let p0 = tracked[0].palmCenter
+                let p1 = tracked[1].palmCenter
+                if let startT = twoPalmStartTime, let anc = twoPalmAnchors {
+                    let maxDrift = max(p0.distance(to: anc.0), p1.distance(to: anc.1))
+                    if maxDrift > config.openPalmMaxMovePerFrame * 2.8 {
+                        twoPalmStartTime = timestamp
+                        twoPalmAnchors = (p0, p1)
+                        gesture = .twoPalmRecenter
                         progressPct = 0
                     } else {
                         let elapsed = timestamp - startT
-                        let frac = max(0.0, min(1.0, elapsed / config.openPalmHoldSeconds))
-                        gesture = .openPalmRecenter
+                        let frac = max(0.0, min(1.0, elapsed / config.twoPalmRecenterHoldSeconds))
+                        gesture = .twoPalmRecenter
                         progressPct = UInt8((frac * 100.0).rounded())
-                        if elapsed >= config.openPalmHoldSeconds {
+                        if elapsed >= config.twoPalmRecenterHoldSeconds {
                             actions.append(.recenter)
                             lastRecenterTime = timestamp
-                            openPalmStartTime = nil
-                            openPalmAnchor = nil
+                            twoPalmStartTime = nil
+                            twoPalmAnchors = nil
                             progressPct = 100
                         }
                     }
                 } else {
-                    openPalmStartTime = timestamp
-                    openPalmAnchor = h.palmCenter
-                    gesture = .openPalmRecenter
+                    twoPalmStartTime = timestamp
+                    twoPalmAnchors = (p0, p1)
+                    gesture = .twoPalmRecenter
                     progressPct = 0
                 }
             } else {
-                openPalmStartTime = nil
-                openPalmAnchor = nil
+                twoPalmStartTime = nil
+                twoPalmAnchors = nil
+
+                // Check 2: Single-Hand Open Palm Steady Hold -> Toggle Spatial Edit ↔ View Lock Mode!
+                if tracked.count == 1,
+                   let h = tracked.first,
+                   !h.isOccluded,
+                   h.isOpenPalm,
+                   h.smoothedScale >= 0.095,
+                   h.palmCenter.x >= 0.22 && h.palmCenter.x <= 0.78,
+                   h.palmCenter.y >= 0.24 && h.palmCenter.y <= 0.80,
+                   (timestamp - lastModeToggleTime) >= config.gestureCooldownSeconds {
+                    if let startT = singlePalmStartTime, let anc = singlePalmAnchor {
+                        if h.palmCenter.distance(to: anc) > config.openPalmMaxMovePerFrame * 2.6 {
+                            singlePalmStartTime = timestamp
+                            singlePalmAnchor = h.palmCenter
+                            gesture = .openPalmRecenter
+                            progressPct = 0
+                        } else {
+                            let elapsed = timestamp - startT
+                            let frac = max(0.0, min(1.0, elapsed / config.modeToggleHoldSeconds))
+                            gesture = .openPalmRecenter
+                            progressPct = UInt8((frac * 100.0).rounded())
+                            if elapsed >= config.modeToggleHoldSeconds {
+                                interactionLocked.toggle()
+                                actions.append(.interactionLockChanged(locked: interactionLocked))
+                                lastModeToggleTime = timestamp
+                                lockFeedbackUntil = timestamp + 0.65
+                                singlePalmStartTime = nil
+                                singlePalmAnchor = nil
+                                gesture = .lockedFeedback
+                                progressPct = 100
+                            }
+                        }
+                    } else {
+                        singlePalmStartTime = timestamp
+                        singlePalmAnchor = h.palmCenter
+                        gesture = .openPalmRecenter
+                        progressPct = 0
+                    }
+                } else {
+                    singlePalmStartTime = nil
+                    singlePalmAnchor = nil
+                    if timestamp <= lockFeedbackUntil {
+                        gesture = .lockedFeedback
+                    }
+                }
             }
         }
 
         let overlay = buildOverlay(gesture: gesture, targetPanel: targetPanel, progressPct: progressPct)
         return StepOutput(actions: actions, overlay: overlay)
+    }
+
+    // MARK: - Outward Resize Direction Vectors (Vision Coords: +X right, +Y up)
+
+    private func outwardUnitVector(for zone: SpatialProtocol.PanelHotZone) -> (Float, Float) {
+        let diag: Float = 0.70710678
+        switch zone {
+        case .cornerTL:    return (-diag, +diag)
+        case .cornerTR:    return (+diag, +diag)
+        case .cornerBL:    return (-diag, -diag)
+        case .cornerBR:    return (+diag, -diag)
+        case .borderLeft:  return (-1.0,  0.0)
+        case .borderRight: return (+1.0,  0.0)
+        case .borderTop:   return ( 0.0, +1.0)
+        default:           return (+diag, +diag)
+        }
     }
 
     // MARK: - Nearest-Neighbor Multi-Hand Tracking + Pinch Hysteresis + Occlusion Grace
@@ -326,9 +439,9 @@ public final class HandGestureStateMachine {
         var updated: [TrackedHand] = []
 
         for s in samples {
-            // Find closest previous tracked hand within generous motion radius
             var bestIdx: Int?
-            var bestDist: Float = 0.28
+            // When tracking a single hand, allow a wider match radius so a fast swipe never spawns a ghost 2nd hand
+            var bestDist: Float = (samples.count == 1 && tracked.count == 1) ? 0.55 : 0.28
             for (idx, prev) in tracked.enumerated() where !usedPrev.contains(idx) {
                 let d = s.pinchPoint.distance(to: prev.smoothedPinch)
                 if d < bestDist {
@@ -393,10 +506,7 @@ public final class HandGestureStateMachine {
             }
         }
 
-        // Preserve hands briefly across momentary Vision motion-blur dropouts:
-        //  - Pinched hands hold for `holdGraceSeconds` (280ms) so drags never drop or switch panels.
-        //  - Hovering hands hold for `hoverGraceSeconds` (140ms) so the AR cursor never blinks and
-        //    pinch engagement counter isn't wiped by a single blurry frame!
+        // Preserve hands briefly across momentary Vision motion-blur dropouts
         for (idx, var prev) in tracked.enumerated() where !usedPrev.contains(idx) {
             let grace = prev.isPinched ? config.holdGraceSeconds : config.hoverGraceSeconds
             if (timestamp - prev.lastSeenTime) <= grace && updated.count < 2 {
@@ -405,7 +515,6 @@ public final class HandGestureStateMachine {
             }
         }
 
-        // Keep deterministic left-to-right ordering for overlay slots
         updated.sort { $0.smoothedPinch.x < $1.smoothedPinch.x }
         tracked = updated
     }
@@ -420,12 +529,13 @@ public final class HandGestureStateMachine {
         ov.gesture = gesture
         ov.targetPanel = targetPanel
         ov.progressPct = progressPct
+        ov.interactionLocked = interactionLocked
+        ov.showChrome = !interactionLocked
 
         func mapToDisplay(_ pt: Point2D) -> (Float, Float) {
-            // Map the ergonomic central ~55°x42° of the 92°x76° camera into [0.05, 0.95] of the waveguide
-            // so the ring follows naturally while staying visible at comfortable chest height.
+            // Map ergonomic central ~55°x42° of the 92° camera into [0.04, 0.96] of waveguide
             let u = max(0.04, min(0.96, 0.5 + (pt.x - 0.5) * 1.75))
-            let v = max(0.05, min(0.95, 0.5 + (pt.y - 0.5) * 1.75))
+            let v = max(0.04, min(0.96, 0.5 + (pt.y - 0.5) * 1.75))
             return (u, v)
         }
 

@@ -130,6 +130,53 @@ final class SpatialProtocolTests: XCTestCase {
         XCTAssertEqual(parsedCam?.width, 640)
         XCTAssertEqual(parsedCam?.height, 480)
         XCTAssertEqual(parsedCam?.seq, 99)
+        XCTAssertNil(parsedCam?.meta)
         XCTAssertEqual(parsedCam?.jpegData, Data([0xFF, 0xD8, 0xFF, 0xD9]))
+
+        // Extended camera frame with 48-byte VIO pose + IMU + Quest 3 hot-zone metadata (flags & 1)
+        var metaPay = Data([0x80, 0x02, 0x68, 0x01, 0x00, 0x00, 0x01, 0x00]) // 640x360 rot=0 flags=1
+        func putU32(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        putU32(&metaPay, 123_456) // tsLo
+        putU32(&metaPay, 0)       // tsHi
+        putU32(&metaPay, Float(0.0).bitPattern)
+        putU32(&metaPay, Float(0.25).bitPattern)
+        putU32(&metaPay, Float(0.0).bitPattern)
+        putU32(&metaPay, Float(0.968).bitPattern)
+        putU32(&metaPay, Float(0.1).bitPattern)
+        putU32(&metaPay, Float(-0.2).bitPattern)
+        putU32(&metaPay, Float(0.3).bitPattern)
+        putU32(&metaPay, Float(0.4811).bitPattern)
+        metaPay.append(2) // gazedPanelId = 2
+        metaPay.append(SpatialProtocol.PanelHotZone.cornerBR.rawValue)
+        metaPay.append(contentsOf: [0, 0]) // reserved
+        putU32(&metaPay, 7) // recenterEpoch
+        metaPay.append(contentsOf: [0xFF, 0xD8, 0xAA, 0xFF, 0xD9])
+        let parsedMeta = SpatialProtocol.parseHandCameraFrame(header: camHdr, payload: metaPay)
+        XCTAssertNotNil(parsedMeta?.meta)
+        XCTAssertEqual(parsedMeta?.meta?.timestampUs, 123_456)
+        XCTAssertEqual(parsedMeta?.meta?.gazedPanelId, 2)
+        XCTAssertEqual(parsedMeta?.meta?.handHotZone, .cornerBR)
+        XCTAssertEqual(parsedMeta?.meta?.recenterEpoch, 7)
+        XCTAssertEqual(parsedMeta?.meta?.focalNorm ?? 0, 0.4811, accuracy: 1e-4)
+        XCTAssertEqual(parsedMeta?.jpegData, Data([0xFF, 0xD8, 0xAA, 0xFF, 0xD9]))
+
+        // Panel Carry & External Head Position packets
+        let carryBeg = SpatialProtocol.panelCarryPacket(panelId: 1, phase: .begin, seq: 50)
+        XCTAssertEqual(carryBeg.count, 16)
+        XCTAssertEqual(carryBeg[2], SpatialProtocol.MsgType.panelCarry.rawValue)
+        XCTAssertEqual(carryBeg[3], 1)
+        XCTAssertEqual(carryBeg[4], 1)
+
+        let carryUpd = SpatialProtocol.panelCarryPacket(panelId: 1, phase: .update, dxRight: 0.1, dyUp: -0.05, dzDepth: 0, seq: 51)
+        XCTAssertEqual(carryUpd.count, 16 + 12)
+        XCTAssertEqual(carryUpd[4], 2)
+
+        let extPos = SpatialProtocol.externalHeadPosPacket(x: 0.2, y: 0.1, z: -0.3, confidence: 0.9, valid: true, resetOrigin: true, seq: 52)
+        XCTAssertEqual(extPos.count, 16 + 16)
+        XCTAssertEqual(extPos[2], SpatialProtocol.MsgType.externalHeadPos.rawValue)
+        XCTAssertEqual(extPos[4], 3) // valid | resetOrigin
     }
 }

@@ -127,6 +127,71 @@ int main() {
     assert(approx(snap[1].pitchRad, 0.0f, 1e-3f));
     assert(approx(snap[1].rollRad, 0.0f, 1e-3f));
 
-    std::printf("ALL 10 spatial_workspace C++ unit tests PASSED!\n");
+    // 11. Quest 3 Hot-Zone classification (Bottom Grab Pill, 4 Corners, Side/Top Borders, safe Interior)
+    assert(SpatialWorkspace::classifyHotZone(0.50f, 0.50f) == HOTZONE_NONE);
+    assert(SpatialWorkspace::classifyHotZone(0.50f, 1.05f) == HOTZONE_BOTTOM_MOVE);
+    assert(SpatialWorkspace::classifyHotZone(0.25f, 0.95f) == HOTZONE_BOTTOM_MOVE);
+    assert(SpatialWorkspace::classifyHotZone(0.02f, 0.02f) == HOTZONE_CORNER_TL);
+    assert(SpatialWorkspace::classifyHotZone(0.98f, 0.02f) == HOTZONE_CORNER_TR);
+    assert(SpatialWorkspace::classifyHotZone(0.02f, 0.98f) == HOTZONE_CORNER_BL);
+    assert(SpatialWorkspace::classifyHotZone(0.98f, 0.98f) == HOTZONE_CORNER_BR);
+    assert(SpatialWorkspace::classifyHotZone(0.01f, 0.50f) == HOTZONE_BORDER_L);
+    assert(SpatialWorkspace::classifyHotZone(0.99f, 0.50f) == HOTZONE_BORDER_R);
+    assert(SpatialWorkspace::classifyHotZone(0.50f, 0.01f) == HOTZONE_BORDER_T);
+
+    // 12. 3D ray hit-test onto Panel 0 bottom grab bar & bottom-right corner
+    ws.resetDefaultLayout({0.0f, 0.0f, 0.0f}, 0.0f);
+    snap = ws.snapshot();
+    {
+        float halfW = snap[0].widthMeters * 0.5f;
+        float halfH = snap[0].heightMeters() * 0.5f;
+        // Aim slightly below Panel 0 center -> hits Bottom Grab Pill!
+        Vec3 bottomTarget{0.0f, -halfH * 1.10f, -SpatialWorkspace::kDefaultDistanceMeters};
+        float u = 0, v = 0;
+        uint8_t zBottom = ws.updateHandHotZone(0, true, {0, 0, 0}, normalize(bottomTarget), &u, &v);
+        assert(zBottom == HOTZONE_BOTTOM_MOVE);
+        assert(ws.snapshot()[0].hoveredHotZone == HOTZONE_BOTTOM_MOVE);
+
+        // Aim at bottom-right corner -> hits CORNER_BR!
+        Vec3 brTarget{+halfW * 0.96f, -halfH * 0.95f, -SpatialWorkspace::kDefaultDistanceMeters};
+        uint8_t zBR = ws.updateHandHotZone(0, true, {0, 0, 0}, normalize(brTarget), &u, &v);
+        assert(zBR == HOTZONE_CORNER_BR);
+
+        // Aim dead center -> interior HOTZONE_NONE (no accidental grab!)
+        uint8_t zCenter = ws.updateHandHotZone(0, true, {0, 0, 0}, {0, 0, -1}, &u, &v);
+        assert(zCenter == HOTZONE_NONE);
+    }
+
+    // 13. Quest 3 Carry-While-Walking: grabbing Panel 0 lets you walk 2m & turn 90deg with window hovering in front,
+    //     and dropping leaves it anchored in 6DoF world space at the new room position!
+    {
+        ws.resetDefaultLayout({0.0f, 0.0f, 0.0f}, 0.0f);
+        ws.beginCarry(0, {0.0f, 0.0f, 0.0f}, 0.0f);
+        assert(ws.carriedPanelId() == 0);
+        assert(ws.snapshot()[0].carried);
+
+        // User walks 2.0m forward (-Z) and 1.0m right (+X), turning +90deg left (yaw = +pi/2 -> facing -X)
+        Vec3 walkedPos{1.0f, 0.15f, -2.0f};
+        float turnedYaw = 1.5707963f;
+        for (int f = 0; f < 60; ++f) {
+            ws.stepCarryFollow(walkedPos, turnedYaw, 1.0f / 60.0f);
+        }
+        snap = ws.snapshot();
+        // Panel 0 should now hover ~1.85m in front of walkedPos along -X!
+        assert(approx(snap[0].position.x, walkedPos.x - SpatialWorkspace::kDefaultDistanceMeters, 0.03f));
+        assert(approx(snap[0].position.y, walkedPos.y, 0.03f));
+        assert(approx(snap[0].position.z, walkedPos.z, 0.03f));
+        assert(approx(snap[0].yawRad, turnedYaw, 0.03f));
+
+        // Release pinch -> panel stays world-locked at new position even when user walks away
+        ws.endCarry(0);
+        assert(ws.carriedPanelId() == -1);
+        assert(!ws.snapshot()[0].carried);
+        Vec3 anchoredPos = ws.snapshot()[0].position;
+        ws.stepCarryFollow({3.0f, 0.0f, 0.0f}, 0.0f, 0.05f);
+        assert(approx(ws.snapshot()[0].position.x, anchoredPos.x, 1e-4f));
+    }
+
+    std::printf("ALL 13 spatial_workspace C++ unit tests PASSED!\n");
     return 0;
 }

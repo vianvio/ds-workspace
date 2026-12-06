@@ -91,7 +91,10 @@ final class SpatialWorkspaceController {
     private let handEngine = HandGestureEngine()
     private(set) var audioStreamingEnabled: Bool = true
     private(set) var muteMacOnAudioStream: Bool = false
-    private(set) var handGestureEnabled: Bool = false
+    /// In Mode 0 (Native 1080p Office), camera streaming stays ON by default to drive BOTH
+    /// Mac-offloaded 6DoF VIO and always-on Quest 3 hand gestures concurrently!
+    private(set) var handGestureEnabled: Bool = true
+    private(set) var handInteractionLocked: Bool = false
     private(set) var lastTelemetry: SpatialProtocol.PongTelemetry?
     private(set) var activePanelId: UInt8 = 0
     private(set) var virtualDisplayPreset: VirtualDisplayPreset = .hidpi1440
@@ -127,15 +130,40 @@ final class SpatialWorkspaceController {
             switch action {
             case let .transform(panelId, dx, dy, dz, scale):
                 self.client.sendPanelTransform(panelId: panelId, dx: dx, dy: dy, dz: dz, scale: scale)
+            case let .carryBegin(panelId):
+                self.client.sendPanelCarry(panelId: panelId, phase: .begin)
+            case let .carryUpdate(panelId, dx, dy, dz):
+                self.client.sendPanelCarry(panelId: panelId, phase: .update, dxRight: dx, dyUp: dy, dzDepth: dz)
+            case let .carryEnd(panelId):
+                self.client.sendPanelCarry(panelId: panelId, phase: .end)
+            case let .interactionLockChanged(locked):
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.handInteractionLocked = locked
+                    self.onPanelsUpdated?()
+                    self.onToast?(locked
+                        ? "🔒 手势已切至锁定浏览模式（防误触 · 单掌稳停 0.85s 解锁）"
+                        : "🖐️ 手势已解锁：抓窗口正下方可随身走 · 抓四角/边框可缩放")
+                }
             case .recenter:
                 self.client.sendRecenter()
                 DispatchQueue.main.async { [weak self] in
-                    self?.onToast?("🖐️ 张掌稳停：6DoF 空间屏幕已回正")
+                    self?.onToast?("🙌 双掌稳停：空间工作台已召唤归中到你面前")
                 }
             }
         }
         handEngine.onOverlay = { [weak self] ov in
             self?.client.sendHandOverlay(ov)
+        }
+        handEngine.onHeadPose = { [weak self] pose in
+            self?.client.sendExternalHeadPos(
+                x: pose.position.x,
+                y: pose.position.y,
+                z: pose.position.z,
+                confidence: pose.confidence,
+                valid: pose.confidence > 0.05,
+                resetOrigin: pose.resetOrigin
+            )
         }
         handEngine.onStats = { [weak self] stats in
             self?.onHandStats?(stats)
@@ -155,10 +183,7 @@ final class SpatialWorkspaceController {
                 if self.audioStreamingEnabled {
                     self.audioCapture.start(muteMacSpeakers: self.muteMacOnAudioStream)
                 }
-                if self.handGestureEnabled {
-                    self.handEngine.setEnabled(true)
-                    self.client.sendSetHandTracking(enabled: true, targetFps: 30, jpegQuality: 45)
-                }
+                self.syncVisionPipelineWithRenderMode()
             } else if case .disconnected = st {
                 self.stopPointerSync()
                 self.audioCapture.stop()
@@ -167,9 +192,14 @@ final class SpatialWorkspaceController {
         }
         client.onTelemetry = { [weak self] pong in
             guard let self else { return }
+            let modeChanged = (self.lastTelemetry == nil) || (self.renderMode != pong.renderMode)
             self.lastTelemetry = pong
             self.renderMode = pong.renderMode
             self.layoutMode = pong.isFlatWallLayout ? .flatWall : .curvedArc
+            if modeChanged {
+                self.syncVisionPipelineWithRenderMode()
+                self.onPanelsUpdated?()
+            }
             if self.gazeFollowSelection && pong.hoveredPanel >= 0 && pong.hoveredPanel < 4 {
                 self.activePanelId = UInt8(pong.hoveredPanel)
             }
@@ -507,10 +537,18 @@ final class SpatialWorkspaceController {
 
     func setRenderMode(_ mode: SpatialProtocol.RenderMode) {
         renderMode = mode
+        // In Stereo 3D OpenXR mode, default camera off so InmoXR hardware VIO runs freely unless user turns gestures on.
+        // In Office 1080p mode, default camera ON so Mac VIO 6DoF + always-on Quest 3 hand gestures run concurrently!
+        if mode == .fullHD1080p {
+            handGestureEnabled = true
+        } else {
+            handGestureEnabled = false
+        }
+        handEngine.setVioEnabled(mode == .fullHD1080p)
         client.sendRenderMode(mode)
         onToast?(mode == .fullHD1080p
-            ? "已切换：真 1080p 6DoF 超清模式（1920×1080 满像素 + 走动 6DoF）"
-            : "已切换：6DoF 双目立体 3D 模式（真 3D 景深 · 硬件半宽 960×1080）")
+            ? "已切换：多窗口超清办公模式（单通 1080p 0 中缝 · Mac 6DoF + 常开手势）"
+            : "已切换：双目立体 3D 模式（保留 Stereo 3D · 960×1080×2）")
         onPanelsUpdated?()
     }
 
@@ -537,15 +575,44 @@ final class SpatialWorkspaceController {
         onPanelsUpdated?()
     }
 
+    private func syncVisionPipelineWithRenderMode() {
+        guard client.isConnected else { return }
+        let isOffice = (renderMode == .fullHD1080p)
+        handEngine.setVioEnabled(isOffice)
+        let wantCam = handGestureEnabled
+        handEngine.setEnabled(wantCam)
+        client.sendSetHandTracking(enabled: wantCam, targetFps: 30, jpegQuality: 45)
+    }
+
+    func toggleHandInteractionLock() {
+        handInteractionLocked.toggle()
+        handEngine.setInteractionLocked(handInteractionLocked)
+        onToast?(handInteractionLocked
+            ? "🔒 手势已切至锁定浏览模式（Mac 6DoF 继续运行 · 单掌 0.85s 解锁）"
+            : "🖐️ 手势已解锁：抓窗口正下方可随身走 · 抓四角/边框可缩放")
+        onPanelsUpdated?()
+    }
+
     func toggleHandGestureTracking() {
-        handGestureEnabled.toggle()
-        handEngine.setEnabled(handGestureEnabled && client.isConnected)
-        if client.isConnected {
-            client.sendSetHandTracking(enabled: handGestureEnabled, targetFps: 30, jpegQuality: 45)
+        if renderMode == .fullHD1080p && handGestureEnabled {
+            // In Office Mode, ⌃⌥⌘H toggles Edit ↔ View Lock without shutting down Mac VIO 6DoF!
+            toggleHandInteractionLock()
+            return
         }
+        handGestureEnabled.toggle()
+        syncVisionPipelineWithRenderMode()
         onToast?(handGestureEnabled
-            ? "🖐️ 手势编辑模式已开（零漂移 3DoF）：单手捏合拖拽 · 双手捏合缩放 · 调好后按 ⌃⌥⌘H 自动恢复真 6DoF"
-            : "已关闭手势模式（已释放摄像头并自动恢复 6DoF 空间位移追踪）")
+            ? "🖐️ 手势交互已开启（注视窗口正下方抓取可移动/随身走 · 四角/边框缩放）"
+            : "已关闭摄像头追踪（已释放摄像头）")
+        onPanelsUpdated?()
+    }
+
+    func toggleCameraVisionMasterSwitch() {
+        handGestureEnabled.toggle()
+        syncVisionPipelineWithRenderMode()
+        onToast?(handGestureEnabled
+            ? "📷 已开启视觉追踪（Mac 6DoF + 常开 Quest 3 手势）"
+            : "📷 已关闭摄像头（极低功耗 3DoF 模式）")
         onPanelsUpdated?()
     }
 

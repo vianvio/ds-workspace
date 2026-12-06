@@ -16,6 +16,7 @@ public enum SpatialProtocol {
         case panelRotate     = 0x14
         case workspaceLayout = 0x15
         case setRenderMode   = 0x16
+        case panelCarry      = 0x17
         case videoConfig     = 0x20
         case videoFrame      = 0x21
         case audioConfig     = 0x22
@@ -23,6 +24,77 @@ public enum SpatialProtocol {
         case setHandTracking = 0x30
         case handCameraFrame = 0x31
         case handOverlay     = 0x32
+        case externalHeadPos = 0x33
+    }
+
+    public enum PanelHotZone: UInt8, Equatable {
+        case none       = 0
+        case bottomMove = 1 // Quest 3 bottom grab bar -> move + carry while walking
+        case cornerTL   = 2
+        case cornerTR   = 3
+        case cornerBL   = 4
+        case cornerBR   = 5
+        case borderLeft = 6
+        case borderRight = 7
+        case borderTop  = 8
+
+        public var isResizeZone: Bool {
+            switch self {
+            case .cornerTL, .cornerTR, .cornerBL, .cornerBR, .borderLeft, .borderRight, .borderTop:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    public enum PanelCarryPhase: UInt32, Equatable {
+        case end    = 0
+        case begin  = 1
+        case update = 2
+    }
+
+    public struct CameraFrameMeta: Equatable {
+        public let timestampUs: UInt64
+        public let headQx: Float
+        public let headQy: Float
+        public let headQz: Float
+        public let headQw: Float
+        public let linAccX: Float
+        public let linAccY: Float
+        public let linAccZ: Float
+        public let focalNorm: Float
+        public let gazedPanelId: UInt8
+        public let handHotZone: PanelHotZone
+        public let recenterEpoch: UInt32
+
+        public init(
+            timestampUs: UInt64 = 0,
+            headQx: Float = 0,
+            headQy: Float = 0,
+            headQz: Float = 0,
+            headQw: Float = 1,
+            linAccX: Float = 0,
+            linAccY: Float = 0,
+            linAccZ: Float = 0,
+            focalNorm: Float = 0.4811,
+            gazedPanelId: UInt8 = 0xFF,
+            handHotZone: PanelHotZone = .none,
+            recenterEpoch: UInt32 = 0
+        ) {
+            self.timestampUs = timestampUs
+            self.headQx = headQx
+            self.headQy = headQy
+            self.headQz = headQz
+            self.headQw = headQw
+            self.linAccX = linAccX
+            self.linAccY = linAccY
+            self.linAccZ = linAccZ
+            self.focalNorm = focalNorm
+            self.gazedPanelId = gazedPanelId
+            self.handHotZone = handHotZone
+            self.recenterEpoch = recenterEpoch
+        }
     }
 
     public struct HandCameraFrame: Equatable {
@@ -31,15 +103,18 @@ public enum SpatialProtocol {
         public let height: UInt16
         public let rotationDeg: UInt16
         public let flags: UInt16
+        public let meta: CameraFrameMeta?
         public let jpegData: Data
     }
 
     public enum HandOverlayGesture: UInt8, Equatable {
-        case none            = 0
-        case hover           = 1
-        case pinchDrag       = 2
-        case twoHandScale    = 3
-        case openPalmRecenter = 4
+        case none             = 0
+        case hover            = 1
+        case pinchDrag        = 2 // Grab bottom bar / move & walk-carry
+        case twoHandScale     = 3 // Corner/border resize OR two-hand pinch zoom
+        case openPalmRecenter = 4 // Single-hand open palm mode-toggle charge
+        case twoPalmRecenter  = 5 // Two-hand open palm workspace recenter charge
+        case lockedFeedback   = 6 // Brief lock/unlock status pulse
     }
 
     public struct HandOverlayState: Equatable {
@@ -53,6 +128,8 @@ public enum SpatialProtocol {
         public var hand1U: Float = 0.5
         public var hand1V: Float = 0.5
         public var hand1Pinch: Float = 0.0
+        public var interactionLocked: Bool = false
+        public var showChrome: Bool = true
 
         public init(
             count: UInt8 = 0,
@@ -64,7 +141,9 @@ public enum SpatialProtocol {
             hand0Pinch: Float = 0.0,
             hand1U: Float = 0.5,
             hand1V: Float = 0.5,
-            hand1Pinch: Float = 0.0
+            hand1Pinch: Float = 0.0,
+            interactionLocked: Bool = false,
+            showChrome: Bool = true
         ) {
             self.count = count
             self.gesture = gesture
@@ -76,6 +155,8 @@ public enum SpatialProtocol {
             self.hand1U = hand1U
             self.hand1V = hand1V
             self.hand1Pinch = hand1Pinch
+            self.interactionLocked = interactionLocked
+            self.showChrome = showChrome
         }
     }
 
@@ -106,6 +187,10 @@ public enum SpatialProtocol {
 
         public var isFlatWallLayout: Bool {
             (flags & 0x2) != 0
+        }
+
+        public var isExternal6DoFActive: Bool {
+            (flags & 0x4) != 0
         }
     }
 
@@ -303,7 +388,48 @@ public enum SpatialProtocol {
         appendLE(&payload, state.hand1U.bitPattern)
         appendLE(&payload, state.hand1V.bitPattern)
         appendLE(&payload, state.hand1Pinch.bitPattern)
-        return pack(type: .handOverlay, panelId: 0, flags: 0, seq: seq, payload: payload)
+        var flags: UInt32 = 0
+        if state.interactionLocked { flags |= 0x1 }
+        if state.showChrome { flags |= 0x2 }
+        return pack(type: .handOverlay, panelId: 0, flags: flags, seq: seq, payload: payload)
+    }
+
+    public static func panelCarryPacket(
+        panelId: UInt8,
+        phase: PanelCarryPhase,
+        dxRight: Float = 0,
+        dyUp: Float = 0,
+        dzDepth: Float = 0,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data()
+        if phase == .update {
+            payload.reserveCapacity(12)
+            appendLE(&payload, dxRight.bitPattern)
+            appendLE(&payload, dyUp.bitPattern)
+            appendLE(&payload, dzDepth.bitPattern)
+        }
+        return pack(type: .panelCarry, panelId: panelId, flags: phase.rawValue, seq: seq, payload: payload)
+    }
+
+    public static func externalHeadPosPacket(
+        x: Float,
+        y: Float,
+        z: Float,
+        confidence: Float,
+        valid: Bool = true,
+        resetOrigin: Bool = false,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 16)
+        appendLE(&payload, x.bitPattern)
+        appendLE(&payload, y.bitPattern)
+        appendLE(&payload, z.bitPattern)
+        appendLE(&payload, confidence.bitPattern)
+        var flags: UInt32 = 0
+        if valid { flags |= 0x1 }
+        if resetOrigin { flags |= 0x2 }
+        return pack(type: .externalHeadPos, panelId: 0, flags: flags, seq: seq, payload: payload)
     }
 
     public static func parseHandCameraFrame(header: Data, payload: Data) -> HandCameraFrame? {
@@ -315,8 +441,43 @@ public enum SpatialProtocol {
         let h = readUInt16LE(payload, offset: 2)
         let rot = readUInt16LE(payload, offset: 4)
         let flags = readUInt16LE(payload, offset: 6)
-        let jpeg = payload.subdata(in: 8..<payload.count)
-        return HandCameraFrame(seq: seq, width: w, height: h, rotationDeg: rot, flags: flags, jpegData: jpeg)
+
+        if (flags & 0x1) != 0 {
+            guard payload.count > 56 else { return nil }
+            let tsLo = UInt64(readUInt32LE(payload, offset: 8))
+            let tsHi = UInt64(readUInt32LE(payload, offset: 12))
+            let tsUs = tsLo | (tsHi << 32)
+            let qx = Float(bitPattern: readUInt32LE(payload, offset: 16))
+            let qy = Float(bitPattern: readUInt32LE(payload, offset: 20))
+            let qz = Float(bitPattern: readUInt32LE(payload, offset: 24))
+            let qw = Float(bitPattern: readUInt32LE(payload, offset: 28))
+            let ax = Float(bitPattern: readUInt32LE(payload, offset: 32))
+            let ay = Float(bitPattern: readUInt32LE(payload, offset: 36))
+            let az = Float(bitPattern: readUInt32LE(payload, offset: 40))
+            let focalNorm = Float(bitPattern: readUInt32LE(payload, offset: 44))
+            let gazedPanel = payload[48]
+            let zoneRaw = payload[49]
+            let recenterEpoch = readUInt32LE(payload, offset: 52)
+            let meta = CameraFrameMeta(
+                timestampUs: tsUs,
+                headQx: qx,
+                headQy: qy,
+                headQz: qz,
+                headQw: qw,
+                linAccX: ax,
+                linAccY: ay,
+                linAccZ: az,
+                focalNorm: focalNorm > 0.1 ? focalNorm : 0.4811,
+                gazedPanelId: gazedPanel,
+                handHotZone: PanelHotZone(rawValue: zoneRaw) ?? .none,
+                recenterEpoch: recenterEpoch
+            )
+            let jpeg = payload.subdata(in: 56..<payload.count)
+            return HandCameraFrame(seq: seq, width: w, height: h, rotationDeg: rot, flags: flags, meta: meta, jpegData: jpeg)
+        } else {
+            let jpeg = payload.subdata(in: 8..<payload.count)
+            return HandCameraFrame(seq: seq, width: w, height: h, rotationDeg: rot, flags: flags, meta: nil, jpegData: jpeg)
+        }
     }
 
     public static func parsePong(header: Data, payload: Data) -> PongTelemetry? {
