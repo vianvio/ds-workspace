@@ -118,6 +118,12 @@ public final class MacSpatialVIOEngine {
         }
     }
 
+    public struct PointUV: Equatable {
+        public var u: Float
+        public var v: Float
+        public init(_ u: Float, _ v: Float) { self.u = u; self.v = v }
+    }
+
     public struct PoseOutput: Equatable {
         public let position: Vec3
         public let confidence: Float
@@ -125,29 +131,31 @@ public final class MacSpatialVIOEngine {
         public let detectedFeatures: Int
         public let isAnchorLocked: Bool
         public let resetOrigin: Bool
+        public let trackedPoints: [PointUV]
     }
 
     public struct Config {
         /// Typical indoor office scene effective depth (meters) for monocular scale prior.
-        public var effectiveDepthMeters: Float = 1.65
+        public var effectiveDepthMeters: Float = 1.70
         public var minDepthMeters: Float = 0.85
         public var maxDepthMeters: Float = 2.80
         /// Maximum per-frame translational step (meters) to clamp sudden occlusion glitches.
-        public var maxStepMeters: Float = 0.16
-        /// Median translational pixel flow below this (with quiet IMU) triggers ZUPT zero-drift lock.
-        public var zuptFlowPx: Float = 0.55
-        public var zuptAccelMps2: Float = 0.25
+        public var maxStepMeters: Float = 0.20
+        /// Fine flow noise floor (px) when IMU motion gate is open — low enough (0.14 px) so slow
+        /// leaning forward/backward registers crisp radial Z parallax immediately!
+        public var zuptFlowPx: Float = 0.14
+        public var zuptAccelMps2: Float = 0.16
         /// Hardware IMU motion-gate threshold (verified INMO Future QTI linear_acceleration static floor is ~0.015 m/s²).
         /// Prevents moving monitors, scrolling text, or night ISO noise from ever drifting a stationary head!
-        public var imuWakeAccelMps2: Float = 0.14
-        public var imuWakeAngVelRadPerSec: Float = 0.14 // ~8 deg/s
+        public var imuWakeAccelMps2: Float = 0.12
+        public var imuWakeAngVelRadPerSec: Float = 0.12 // ~7 deg/s
         public var imuMotionHoldSeconds: Double = 0.90
         /// Minimum inliers required before trusting a frame-to-frame translation step.
-        public var minStepInliers: Int = 10
+        public var minStepInliers: Int = 7
         /// Minimum Shi-Tomasi structure-tensor corner score (tuned for denoised real indoor & night JPEG streams).
-        public var minCornerScore: Float = 16.0
+        public var minCornerScore: Float = 14.0
         /// Minimum ZNCC patch similarity required for a tracked KLT feature to be accepted.
-        public var minZncc: Float = 0.72
+        public var minZncc: Float = 0.64
         /// Maximum rotational/translational divergence from anchor before promoting a fresh keyframe.
         public var anchorMaxAngleRad: Float = 36.0 * .pi / 180.0
         public var anchorMaxDistMeters: Float = 0.72
@@ -170,6 +178,9 @@ public final class MacSpatialVIOEngine {
         let w1: Int
         let h1: Int
         let l1: [Float]
+        let w2: Int
+        let h2: Int
+        let l2: [Float]
         let rot: Quat
         let focalPx: Float
         let cx: Float
@@ -228,7 +239,7 @@ public final class MacSpatialVIOEngine {
         exclusionRects: [NormRect] = []
     ) -> PoseOutput {
         guard width >= 48, height >= 32, luma.count >= width * height else {
-            return PoseOutput(position: position, confidence: 0, inlierCount: 0, detectedFeatures: 0, isAnchorLocked: false, resetOrigin: false)
+            return PoseOutput(position: position, confidence: 0, inlierCount: 0, detectedFeatures: 0, isAnchorLocked: false, resetOrigin: false, trackedPoints: [])
         }
 
         var didResetOrigin = false
@@ -260,7 +271,8 @@ public final class MacSpatialVIOEngine {
                 inlierCount: feats.count,
                 detectedFeatures: feats.count,
                 isAnchorLocked: anchor != nil,
-                resetOrigin: didResetOrigin
+                resetOrigin: didResetOrigin,
+                trackedPoints: feats.map { PointUV($0.u / Float(width), $0.v / Float(height)) }
             )
         }
 
@@ -273,7 +285,7 @@ public final class MacSpatialVIOEngine {
             if feats.count >= 12 {
                 anchor = AnchorKeyframe(frame: cur, position: position, features: feats)
             }
-            return PoseOutput(position: position, confidence: 0.3, inlierCount: feats.count, detectedFeatures: feats.count, isAnchorLocked: false, resetOrigin: didResetOrigin)
+            return PoseOutput(position: position, confidence: 0.3, inlierCount: feats.count, detectedFeatures: feats.count, isAnchorLocked: false, resetOrigin: didResetOrigin, trackedPoints: feats.map { PointUV($0.u / Float(width), $0.v / Float(height)) })
         }
 
         // 1. Hardware IMU Motion-Energy Gate (200Hz QTI linear_acceleration static floor is ~0.015 m/s²).
@@ -426,7 +438,8 @@ public final class MacSpatialVIOEngine {
             inlierCount: inliers,
             detectedFeatures: nextFeatures.count,
             isAnchorLocked: anchorLocked,
-            resetOrigin: didResetOrigin
+            resetOrigin: didResetOrigin,
+            trackedPoints: survivingFeatures.map { PointUV($0.u / Float(width), $0.v / Float(height)) }
         )
     }
 
@@ -493,6 +506,23 @@ public final class MacSpatialVIOEngine {
                 }
             }
         }
+        let w2 = max(16, w1 / 2)
+        let h2 = max(12, h1 / 2)
+        var l2 = [Float](repeating: 0, count: w2 * h2)
+        l1.withUnsafeBufferPointer { src in
+            l2.withUnsafeMutableBufferPointer { dst in
+                for y in 0..<h2 {
+                    let row0 = (y * 2) * w1
+                    let row1 = min(h1 - 1, y * 2 + 1) * w1
+                    let dRow = y * w2
+                    for x in 0..<w2 {
+                        let x2 = x * 2
+                        let x2p = min(w1 - 1, x2 + 1)
+                        dst[dRow + x] = 0.25 * (src[row0 + x2] + src[row0 + x2p] + src[row1 + x2] + src[row1 + x2p])
+                    }
+                }
+            }
+        }
         return PyramidFrame(
             width: width,
             height: height,
@@ -500,6 +530,9 @@ public final class MacSpatialVIOEngine {
             w1: w1,
             h1: h1,
             l1: l1,
+            w2: w2,
+            h2: h2,
+            l2: l2,
             rot: rot,
             focalPx: focalNorm * Float(width),
             cx: Float(width) * 0.5,
@@ -656,9 +689,17 @@ public final class MacSpatialVIOEngine {
                 continue
             }
 
-            // Level 1 (coarse) LK initialized at rotation-predicted coordinates
-            var curU1 = predU * 0.5
-            var curV1 = predV * 0.5
+            // Level 2 (extra-coarse, handles fast walking / standing up to ~32 px/frame!)
+            var curU2 = predU * 0.25
+            var curV2 = predV * 0.25
+            let ok2 = refineLK(
+                src: src.l2, srcW: src.w2, srcH: src.h2, su: feat.u * 0.25, sv: feat.v * 0.25,
+                dst: dst.l2, dstW: dst.w2, dstH: dst.h2, du: &curU2, dv: &curV2,
+                radius: 3, maxIters: 5
+            )
+            // Level 1 (coarse) LK
+            var curU1 = ok2 ? (curU2 * 2.0) : (predU * 0.5)
+            var curV1 = ok2 ? (curV2 * 2.0) : (predV * 0.5)
             let ok1 = refineLK(
                 src: src.l1, srcW: src.w1, srcH: src.h1, su: feat.u * 0.5, sv: feat.v * 0.5,
                 dst: dst.l1, dstW: dst.w1, dstH: dst.h1, du: &curU1, dv: &curV1,
@@ -675,7 +716,7 @@ public final class MacSpatialVIOEngine {
             ) else { continue }
 
             guard curU >= border && curU < maxU && curV >= border && curV < maxV else { continue }
-            if hypot(curU - predU, curV - predV) > 20.0 { continue }
+            if hypot(curU - predU, curV - predV) > 34.0 { continue }
             if isExcluded(u: curU, v: curV, width: dst.width, height: dst.height, exclusions: exclusions) {
                 continue
             }
@@ -851,7 +892,7 @@ public final class MacSpatialVIOEngine {
         for iter in 0..<4 {
             var a00: Float = 0, a02: Float = 0
             var a11: Float = 0, a12: Float = 0
-            var a22: Float = 2e-4 // gentle Z-axis Tikhonov damping prevents noise blowup near center
+            var a22: Float = 3e-5 // light Z-axis Tikhonov guard preserves crisp forward/backward leaning!
             var b0: Float = 0, b1: Float = 0, b2: Float = 0
 
             for p in pairs {

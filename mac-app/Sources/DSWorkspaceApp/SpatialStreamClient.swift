@@ -410,6 +410,11 @@ final class SpatialStreamClient {
         sendControlPacket(pkt)
     }
 
+    func sendHandSkeleton(_ data: SpatialProtocol.HandSkeletonPacketData) {
+        let pkt = SpatialProtocol.handSkeletonPacket(data, seq: nextSeq())
+        sendControlPacket(pkt)
+    }
+
     func sendAudioData(_ pcm: Data) {
         guard isConnected, !pcm.isEmpty else { return }
 

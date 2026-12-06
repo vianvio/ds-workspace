@@ -134,6 +134,16 @@ public:
             extHeadPosSmooth_ = {0.0f, 0.0f, 0.0f};
             extHeadPosOrigin_ = {0.0f, 0.0f, 0.0f};
             extHeadPosValid_ = false;
+            extHeadPosInitialized_ = false;
+        }
+        {
+            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+            imuRingCount_ = 0;
+            imuRingHead_ = 0;
+        }
+        {
+            std::lock_guard<std::mutex> slk(handSkelMu_);
+            handSkel_ = {};
         }
         latestGazedPanel_.store(0);
         latestHandHotZone_.store(dsw::HOTZONE_NONE);
@@ -209,11 +219,9 @@ public:
 
         dsw::Quat hq{0.0f, 0.0f, 0.0f, 1.0f};
         dsw::Vec3 lacc{0.0f, 0.0f, 0.0f};
-        {
-            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
-            hq = headRotGl_;
-            lacc = linAccWorld_;
-        }
+        // Exact Camera2 SENSOR_INFO_TIMESTAMP_SOURCE=REALTIME (CLOCK_BOOTTIME) -> lookup & SLERP
+        // from 200Hz QTI ring buffer at exposure midpoint (+6ms) to eliminate ~35ms head-turn lag!
+        lookupImuPoseAtNs(timestampUs * 1000LL + 6000000LL, hq, lacc);
         uint8_t gazedPanel = static_cast<uint8_t>(latestGazedPanel_.load());
         uint8_t hotZone    = latestHandHotZone_.load();
         uint32_t epoch     = recenterEpoch_.load();
@@ -491,10 +499,10 @@ private:
                 auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     nowClock - extHeadPosUpdated_
                 ).count();
-                if (extHeadPosValid_ && ageMs <= 1800) {
-                    float alpha = std::clamp(1.0f - std::exp(-dtSec * 18.0f), 0.12f, 0.60f);
+                if (extHeadPosInitialized_ && ageMs <= 2500) {
+                    float alpha = std::clamp(1.0f - std::exp(-dtSec * 22.0f), 0.16f, 0.65f);
                     extHeadPosSmooth_ = extHeadPosSmooth_ + (extHeadPosTarget_ - extHeadPosSmooth_) * alpha;
-                    ext6DoFActive = true;
+                    ext6DoFActive = extHeadPosValid_ || (ageMs <= 600);
                 }
                 headPos = extHeadPosSmooth_ - extHeadPosOrigin_;
             }
@@ -588,9 +596,23 @@ private:
             float timeSec = std::chrono::duration<float>(nowClock - tStart).count();
             bool showChrome = handTrackingActive_.load() && !handOv.interactionLocked && handOv.showChrome;
 
+            dsw::HandSkeletonData handSkel{};
+            {
+                std::lock_guard<std::mutex> slk(handSkelMu_);
+                auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    nowClock - handSkelUpdated_
+                ).count();
+                if (handSkel_.visible && handSkel_.count > 0 && ageMs <= 450) {
+                    handSkel = handSkel_;
+                }
+            }
+
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, winW, winH);
             renderer_.renderEye(viewMat, projMat, panels, timeSec, showChrome);
+            if (handSkel.visible && handSkel.count > 0) {
+                renderer_.renderHandSkeleton(handSkel, 0.0f, 1.0f, 0.0f, 1.0f);
+            }
             if (handOv.count > 0 || handOv.gesture == 6) {
                 renderer_.renderHandOverlay(handOv, 0.0f, 1.0f, 0.0f, 1.0f, aspect, timeSec);
             }
@@ -1541,6 +1563,9 @@ private:
                             std::lock_guard<std::mutex> qlk(qtiQuatMu_);
                             qtiQuat_ = qtiQ;
                             headRotGl_ = glRot;
+                            imuRing_[imuRingHead_] = {ev[i].timestamp, glRot, linAccWorld_};
+                            imuRingHead_ = (imuRingHead_ + 1) % kImuRingCapacity;
+                            if (imuRingCount_ < kImuRingCapacity) imuRingCount_++;
                         }
                         dsw::Vec3 fwdEnu = dsw::rotateByQuat(qtiQ, {0.0f, 0.0f, -1.0f});
                         float horiz = std::hypot(fwdEnu.x, fwdEnu.y);
@@ -1665,6 +1690,10 @@ private:
             {
                 std::lock_guard<std::mutex> olk(handOvMu_);
                 handOv_ = {};
+            }
+            {
+                std::lock_guard<std::mutex> slk(handSkelMu_);
+                handSkel_ = {};
             }
             {
                 std::lock_guard<std::mutex> elk(extPosMu_);
@@ -1934,14 +1963,47 @@ private:
                         bool valid = (flags & 0x1u) != 0 && conf > 0.05f;
                         bool resetOrig = (flags & 0x2u) != 0;
                         std::lock_guard<std::mutex> elk(extPosMu_);
-                        if (resetOrig || !extHeadPosValid_) {
-                            extHeadPosOrigin_ = clamped - (extHeadPosSmooth_ - extHeadPosOrigin_);
+                        if (resetOrig || !extHeadPosInitialized_) {
+                            extHeadPosOrigin_ = clamped;
                             extHeadPosSmooth_ = clamped;
+                            extHeadPosTarget_ = clamped;
+                            extHeadPosInitialized_ = true;
+                        } else if (valid) {
+                            // Never swallow accumulated real 6DoF motion on brief blur frames!
+                            extHeadPosTarget_ = clamped;
                         }
-                        extHeadPosTarget_ = clamped;
                         extHeadPosValid_ = valid;
                         extHeadPosUpdated_ = std::chrono::steady_clock::now();
                     }
+                }
+                break;
+            case dsw::MSG_HAND_SKELETON:
+                if (payload.size() >= 4) {
+                    dsw::HandSkeletonData sk{};
+                    sk.visible = (flags & 0x1u) != 0;
+                    int cnt = std::min(2, static_cast<int>(payload[0]));
+                    sk.count = cnt;
+                    for (int hi = 0; hi < cnt; ++hi) {
+                        size_t base = 4 + static_cast<size_t>(hi) * 268;
+                        if (base + 268 > payload.size()) {
+                            sk.count = hi;
+                            break;
+                        }
+                        auto& h = sk.hands[hi];
+                        for (int ji = 0; ji < 21; ++ji) {
+                            size_t jb = base + static_cast<size_t>(ji) * 12;
+                            std::memcpy(&h.joints[ji].u, &payload[jb], 4);
+                            std::memcpy(&h.joints[ji].v, &payload[jb + 4], 4);
+                            std::memcpy(&h.joints[ji].conf, &payload[jb + 8], 4);
+                        }
+                        std::memcpy(&h.pinchRatio, &payload[base + 252], 4);
+                        std::memcpy(&h.thumbConf,  &payload[base + 256], 4);
+                        std::memcpy(&h.indexConf,  &payload[base + 260], 4);
+                        std::memcpy(&h.stateCode,  &payload[base + 264], 4);
+                    }
+                    std::lock_guard<std::mutex> slk(handSkelMu_);
+                    handSkel_ = sk;
+                    handSkelUpdated_ = std::chrono::steady_clock::now();
                 }
                 break;
             default:
@@ -1960,10 +2022,88 @@ private:
     std::atomic<bool>  qtiValid_{false};
     std::atomic<bool>  qtiHorizOk_{false};
     std::atomic<float> qtiYawRad_{0.0f};
+    struct ImuPoseSample {
+        int64_t tsNs = 0;
+        dsw::Quat headRotGl{0.0f, 0.0f, 0.0f, 1.0f};
+        dsw::Vec3 linAccWorld{0.0f, 0.0f, 0.0f};
+    };
+    static constexpr int kImuRingCapacity = 64;
+
+    static dsw::Quat quatSlerp(const dsw::Quat& a, const dsw::Quat& bIn, float t) {
+        dsw::Quat b = bIn;
+        float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        if (d < 0.0f) {
+            d = -d;
+            b = {-b.x, -b.y, -b.z, -b.w};
+        }
+        dsw::Quat res;
+        if (d > 0.9995f) {
+            res = {
+                a.x + t * (b.x - a.x),
+                a.y + t * (b.y - a.y),
+                a.z + t * (b.z - a.z),
+                a.w + t * (b.w - a.w)
+            };
+        } else {
+            float theta0 = std::acos(std::clamp(d, -1.0f, 1.0f));
+            float sin0 = std::sin(theta0);
+            float s0 = std::sin((1.0f - t) * theta0) / sin0;
+            float s1 = std::sin(t * theta0) / sin0;
+            res = {
+                s0 * a.x + s1 * b.x,
+                s0 * a.y + s1 * b.y,
+                s0 * a.z + s1 * b.z,
+                s0 * a.w + s1 * b.w
+            };
+        }
+        float len = std::sqrt(res.x * res.x + res.y * res.y + res.z * res.z + res.w * res.w);
+        if (len > 1e-6f) {
+            res.x /= len; res.y /= len; res.z /= len; res.w /= len;
+        }
+        return res;
+    }
+
+    void lookupImuPoseAtNs(int64_t targetNs, dsw::Quat& outRot, dsw::Vec3& outAcc) {
+        std::lock_guard<std::mutex> qlk(qtiQuatMu_);
+        outRot = headRotGl_;
+        outAcc = linAccWorld_;
+        if (imuRingCount_ <= 0 || targetNs <= 0) return;
+
+        // Walk ring chronologically from oldest to newest to bracket targetNs
+        int oldest = (imuRingHead_ - imuRingCount_ + kImuRingCapacity) % kImuRingCapacity;
+        const ImuPoseSample* prev = nullptr;
+        for (int k = 0; k < imuRingCount_; ++k) {
+            const auto& cur = imuRing_[(oldest + k) % kImuRingCapacity];
+            if (cur.tsNs >= targetNs) {
+                if (!prev) {
+                    outRot = cur.headRotGl;
+                    outAcc = cur.linAccWorld;
+                } else {
+                    int64_t span = cur.tsNs - prev->tsNs;
+                    float frac = (span > 0)
+                        ? std::clamp(static_cast<float>(targetNs - prev->tsNs) / static_cast<float>(span), 0.0f, 1.0f)
+                        : 1.0f;
+                    outRot = quatSlerp(prev->headRotGl, cur.headRotGl, frac);
+                    outAcc = prev->linAccWorld * (1.0f - frac) + cur.linAccWorld * frac;
+                }
+                return;
+            }
+            prev = &cur;
+        }
+        // targetNs is newer than newest sample -> use latest
+        if (prev) {
+            outRot = prev->headRotGl;
+            outAcc = prev->linAccWorld;
+        }
+    }
+
     std::mutex qtiQuatMu_;
     dsw::Quat  qtiQuat_{0.0f, 0.0f, 0.0f, 1.0f};
     dsw::Quat  headRotGl_{0.0f, 0.0f, 0.0f, 1.0f};
     dsw::Vec3  linAccWorld_{0.0f, 0.0f, 0.0f};
+    ImuPoseSample imuRing_[kImuRingCapacity]{};
+    int        imuRingHead_ = 0;
+    int        imuRingCount_ = 0;
     dsw::Quat  stillAnchorQti_{0.0f, 0.0f, 0.0f, 1.0f};
 
     std::mutex extPosMu_;
@@ -1971,11 +2111,16 @@ private:
     dsw::Vec3  extHeadPosSmooth_{0.0f, 0.0f, 0.0f};
     dsw::Vec3  extHeadPosOrigin_{0.0f, 0.0f, 0.0f};
     bool       extHeadPosValid_ = false;
+    bool       extHeadPosInitialized_ = false;
     std::chrono::steady_clock::time_point extHeadPosUpdated_{};
     std::atomic<uint32_t> recenterEpoch_{1};
     std::atomic<int>      latestGazedPanel_{0};
     std::atomic<uint8_t>  latestHandHotZone_{dsw::HOTZONE_NONE};
     ANativeWindow*        nativeWindow_ = nullptr;
+
+    std::mutex handSkelMu_;
+    dsw::HandSkeletonData handSkel_{};
+    std::chrono::steady_clock::time_point handSkelUpdated_{};
     std::chrono::steady_clock::time_point lastMotionTime_{};
     bool  stillAnchorValid_ = false;
     bool  screenKeepOnActive_ = true;

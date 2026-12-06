@@ -25,6 +25,7 @@ public enum SpatialProtocol {
         case handCameraFrame = 0x31
         case handOverlay     = 0x32
         case externalHeadPos = 0x33
+        case handSkeleton    = 0x34
     }
 
     public enum PanelHotZone: UInt8, Equatable {
@@ -105,6 +106,58 @@ public enum SpatialProtocol {
         public let flags: UInt16
         public let meta: CameraFrameMeta?
         public let jpegData: Data
+    }
+
+    public struct HandSkeletonJoint: Equatable {
+        public var u: Float
+        public var v: Float
+        public var confidence: Float
+
+        public init(u: Float = 0, v: Float = 0, confidence: Float = 0) {
+            self.u = u
+            self.v = v
+            self.confidence = confidence
+        }
+    }
+
+    public struct HandSkeletonHand: Equatable {
+        /// Ordered 21 Vision joints:
+        /// 0: wrist
+        /// 1..4: thumb (CMC, MP, IP, Tip)
+        /// 5..8: index (MCP, PIP, DIP, Tip)
+        /// 9..12: middle (MCP, PIP, DIP, Tip)
+        /// 13..16: ring (MCP, PIP, DIP, Tip)
+        /// 17..20: little (MCP, PIP, DIP, Tip)
+        public var joints: [HandSkeletonJoint]
+        public var pinchRatio: Float
+        public var thumbConf: Float
+        public var indexConf: Float
+        /// 0 = open/relaxed, 1 = near pinch, 2 = pinched active, 3 = open palm
+        public var stateCode: Float
+
+        public init(
+            joints: [HandSkeletonJoint],
+            pinchRatio: Float = 1.0,
+            thumbConf: Float = 0.0,
+            indexConf: Float = 0.0,
+            stateCode: Float = 0.0
+        ) {
+            self.joints = joints
+            self.pinchRatio = pinchRatio
+            self.thumbConf = thumbConf
+            self.indexConf = indexConf
+            self.stateCode = stateCode
+        }
+    }
+
+    public struct HandSkeletonPacketData: Equatable {
+        public var visible: Bool
+        public var hands: [HandSkeletonHand]
+
+        public init(visible: Bool = true, hands: [HandSkeletonHand] = []) {
+            self.visible = visible
+            self.hands = hands
+        }
     }
 
     public enum HandOverlayGesture: UInt8, Equatable {
@@ -430,6 +483,31 @@ public enum SpatialProtocol {
         if valid { flags |= 0x1 }
         if resetOrigin { flags |= 0x2 }
         return pack(type: .externalHeadPos, panelId: 0, flags: flags, seq: seq, payload: payload)
+    }
+
+    public static func handSkeletonPacket(
+        _ data: HandSkeletonPacketData,
+        seq: UInt32 = 0
+    ) -> Data {
+        let clampedHands = Array(data.hands.prefix(2))
+        var payload = Data(capacity: 4 + clampedHands.count * 268)
+        payload.append(UInt8(clampedHands.count))
+        payload.append(0)
+        payload.append(0)
+        payload.append(0)
+        for hand in clampedHands {
+            for i in 0..<21 {
+                let j = i < hand.joints.count ? hand.joints[i] : HandSkeletonJoint()
+                appendLE(&payload, j.u.bitPattern)
+                appendLE(&payload, j.v.bitPattern)
+                appendLE(&payload, j.confidence.bitPattern)
+            }
+            appendLE(&payload, hand.pinchRatio.bitPattern)
+            appendLE(&payload, hand.thumbConf.bitPattern)
+            appendLE(&payload, hand.indexConf.bitPattern)
+            appendLE(&payload, hand.stateCode.bitPattern)
+        }
+        return pack(type: .handSkeleton, panelId: 0, flags: data.visible ? 1 : 0, seq: seq, payload: payload)
     }
 
     public static func parseHandCameraFrame(header: Data, payload: Data) -> HandCameraFrame? {

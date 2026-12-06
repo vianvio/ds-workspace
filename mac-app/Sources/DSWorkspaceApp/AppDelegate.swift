@@ -847,6 +847,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         camMasterItem.state = spatialController.handGestureEnabled ? .on : .off
         spatialHubMenu.addItem(camMasterItem)
 
+        let arSkelItem = NSMenuItem(
+            title: "🦴 眼镜端显示 21 点手势骨架图（校准/防误判调试）",
+            action: #selector(onToggleARSkeleton),
+            keyEquivalent: ""
+        )
+        arSkelItem.target = self
+        arSkelItem.state = spatialController.showARSkeleton ? .on : .off
+        spatialHubMenu.addItem(arSkelItem)
+
+        let debugWinItem = NSMenuItem(
+            title: "🔬 打开 Mac 端骨架 + 6DoF 追踪实时调试窗口",
+            action: #selector(onToggleHandDebugWindow),
+            keyEquivalent: ""
+        )
+        debugWinItem.target = self
+        debugWinItem.state = spatialController.isDebugWindowVisible ? .on : .off
+        spatialHubMenu.addItem(debugWinItem)
+
         spatialHubMenu.addItem(NSMenuItem.separator())
 
         // Per-panel source assignment submenus (Panel 0..3)
@@ -1043,6 +1061,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onToggleMuteMacSpeakers()      { spatialController.toggleMuteMacOnAudioStream() }
     @objc private func onToggleHandGesture()          { spatialController.toggleHandGestureTracking() }
     @objc private func onToggleCameraVisionMaster()   { spatialController.toggleCameraVisionMasterSwitch() }
+    @objc private func onToggleARSkeleton()           { spatialController.toggleARSkeletonOverlay() }
+    @objc private func onToggleHandDebugWindow()      { spatialController.toggleHandDebugPreviewWindow() }
 
     @objc private func onSelectVirtualDisplayPreset(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,

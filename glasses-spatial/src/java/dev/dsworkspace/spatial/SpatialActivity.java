@@ -643,10 +643,10 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     // -------------------------------------------------------------------------
 
     private final class HandCameraStreamer {
-        // 640x360 (16:9) matches the waveguide FOV, trims useless desk/ceiling pixels,
-        // preserves full fingertip resolution for Apple Vision, and cuts glasses CPU & Wi-Fi load ~35%.
+        // Full uncropped 4:3 (640x480) uses the entire 92° x 76° physical 16MP sensor FOV (+33% more
+        // vertical FOV than cropped 16:9 640x360!) so hands at chest/desk height never clip out of view.
         private static final int CAP_W = 640;
-        private static final int CAP_H = 360;
+        private static final int CAP_H = 480;
 
         private final Object lock = new Object();
         private HandlerThread thread;

@@ -52,6 +52,7 @@ enum SpatialMsgType : uint8_t {
     MSG_HAND_CAMERA_FRAME = 0x31, // Glasses -> Mac; payload: uint16 w,h,rot,flags (+ optional 48B VIO/HotZone meta if flags&1) + JPEG bytes
     MSG_HAND_OVERLAY      = 0x32, // Mac -> Glasses (flags: bit0=locked, bit1=showChrome; 28B): count, gesture, targetPanel, progressPct, 6 floats
     MSG_EXTERNAL_HEAD_POS = 0x33, // Mac -> Glasses (16B): flags(bit0=valid6DoF, bit1=resetOrigin); float posX, posY, posZ, confidence
+    MSG_HAND_SKELETON     = 0x34, // Mac -> Glasses (flags: bit0=visible; 4 + 268*count B): 21 Vision joints (u,v,conf) + pinch telemetry per hand
 };
 
 } // namespace dsw

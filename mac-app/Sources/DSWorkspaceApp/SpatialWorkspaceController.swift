@@ -95,6 +95,8 @@ final class SpatialWorkspaceController {
     /// Mac-offloaded 6DoF VIO and always-on Quest 3 hand gestures concurrently!
     private(set) var handGestureEnabled: Bool = true
     private(set) var handInteractionLocked: Bool = false
+    private(set) var showARSkeleton: Bool = true
+    private let debugWindow = HandSkeletonDebugWindow()
     private(set) var lastTelemetry: SpatialProtocol.PongTelemetry?
     private(set) var activePanelId: UInt8 = 0
     private(set) var virtualDisplayPreset: VirtualDisplayPreset = .hidpi1440
@@ -155,6 +157,17 @@ final class SpatialWorkspaceController {
         handEngine.onOverlay = { [weak self] ov in
             self?.client.sendHandOverlay(ov)
         }
+        handEngine.onSkeleton = { [weak self] skel in
+            self?.client.sendHandSkeleton(skel)
+        }
+        handEngine.onDebugFrame = { [weak self] snap in
+            self?.debugWindow.update(snapshot: snap)
+        }
+        debugWindow.onVisibilityChanged = { [weak self] visible in
+            self?.handEngine.setDebugPreviewActive(visible)
+            self?.onPanelsUpdated?()
+        }
+        handEngine.setShowARSkeleton(showARSkeleton)
         handEngine.onHeadPose = { [weak self] pose in
             self?.client.sendExternalHeadPos(
                 x: pose.position.x,
@@ -613,6 +626,24 @@ final class SpatialWorkspaceController {
         onToast?(handGestureEnabled
             ? "📷 已开启视觉追踪（Mac 6DoF + 常开 Quest 3 手势）"
             : "📷 已关闭摄像头（极低功耗 3DoF 模式）")
+        onPanelsUpdated?()
+    }
+
+    var isDebugWindowVisible: Bool {
+        debugWindow.isVisible
+    }
+
+    func toggleARSkeletonOverlay() {
+        showARSkeleton.toggle()
+        handEngine.setShowARSkeleton(showARSkeleton)
+        onToast?(showARSkeleton
+            ? "🦴 已开启：眼镜端 21 点手势骨架叠加（绿=捏住 · 黄=接近 · 红=指尖遮挡低置信度）"
+            : "已隐藏眼镜端手势骨架叠加")
+        onPanelsUpdated?()
+    }
+
+    func toggleHandDebugPreviewWindow() {
+        debugWindow.toggle()
         onPanelsUpdated?()
     }
 

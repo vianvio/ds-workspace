@@ -178,5 +178,16 @@ final class SpatialProtocolTests: XCTestCase {
         XCTAssertEqual(extPos.count, 16 + 16)
         XCTAssertEqual(extPos[2], SpatialProtocol.MsgType.externalHeadPos.rawValue)
         XCTAssertEqual(extPos[4], 3) // valid | resetOrigin
+
+        let joints = (0..<21).map { SpatialProtocol.HandSkeletonJoint(u: Float($0) * 0.04, v: 0.5, confidence: 0.95) }
+        let skel = SpatialProtocol.HandSkeletonPacketData(
+            visible: true,
+            hands: [SpatialProtocol.HandSkeletonHand(joints: joints, pinchRatio: 0.06, thumbConf: 0.92, indexConf: 0.95, stateCode: 2.0)]
+        )
+        let skelPkt = SpatialProtocol.handSkeletonPacket(skel, seq: 53)
+        XCTAssertEqual(skelPkt.count, 16 + 4 + 268)
+        XCTAssertEqual(skelPkt[2], SpatialProtocol.MsgType.handSkeleton.rawValue)
+        XCTAssertEqual(skelPkt[4], 1) // visible
+        XCTAssertEqual(skelPkt[16], 1) // 1 hand
     }
 }

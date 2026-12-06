@@ -42,6 +42,8 @@ public final class HandGestureStateMachine {
         public var pinchRatio: Float      // distance(thumbTip, indexTip) / palmScale
         public var isOpenPalm: Bool       // all 4 fingers cleanly extended & not pinching
         public var isPinchPostureValid: Bool // anti-fist / finger-extension gate for engaging a new pinch
+        public var thumbTipConfidence: Float
+        public var indexTipConfidence: Float
         public var confidence: Float
 
         public init(
@@ -51,6 +53,8 @@ public final class HandGestureStateMachine {
             pinchRatio: Float,
             isOpenPalm: Bool,
             isPinchPostureValid: Bool = true,
+            thumbTipConfidence: Float = 0.9,
+            indexTipConfidence: Float = 0.9,
             confidence: Float = 1.0
         ) {
             self.pinchPoint = pinchPoint
@@ -59,6 +63,8 @@ public final class HandGestureStateMachine {
             self.pinchRatio = pinchRatio
             self.isOpenPalm = isOpenPalm
             self.isPinchPostureValid = isPinchPostureValid
+            self.thumbTipConfidence = thumbTipConfidence
+            self.indexTipConfidence = indexTipConfidence
             self.confidence = confidence
         }
     }
@@ -78,18 +84,22 @@ public final class HandGestureStateMachine {
     }
 
     public struct Config {
-        public var minPalmScale: Float = 0.075
-        /// Ignore hands resting on desk/keyboard (bottom 20% of camera frame) when engaging a new pinch.
-        public var minInteractY: Float = 0.20
-        public var pinchEngageRatio: Float = 0.26
-        public var pinchReleaseRatio: Float = 0.44
-        public var pinchEngageFrames: Int = 2
-        /// Hold active pinch/carry lock through brief Vision occlusion/blur dropouts (seconds).
-        public var holdGraceSeconds: Double = 0.28
-        /// Hold hovering hand cursor briefly across 1..3 motion-blur frames to eliminate ring flicker.
-        public var hoverGraceSeconds: Double = 0.14
+        public var minPalmScale: Float = 0.068
+        /// Ignore hands resting flat on desk/keyboard (bottom 10% of the tall 4:3 640x480 camera frame).
+        public var minInteractY: Float = 0.10
+        /// Precision pinch engage threshold (real egocentric pinches measure 0.01..0.14;
+        /// relaxed-hand perspective overlap measures 0.20..0.35 -> cleanly rejected!).
+        public var pinchEngageRatio: Float = 0.17
+        public var pinchReleaseRatio: Float = 0.34
+        /// Require 3 consecutive frames (~100ms) + high thumb/index tip confidence to engage a new pinch.
+        public var pinchEngageFrames: Int = 3
+        public var minTipConfidenceForEngage: Float = 0.45
+        /// Hold active pinch/carry lock through brief FOV-edge dips & motion blur while walking (seconds).
+        public var holdGraceSeconds: Double = 0.55
+        /// Hold hovering hand cursor briefly across motion-blur frames to eliminate flicker.
+        public var hoverGraceSeconds: Double = 0.18
         /// Sticky grace window so slight fingertip shift while closing a pinch on a hot-zone still triggers it.
-        public var hotZoneLatchSeconds: Double = 0.22
+        public var hotZoneLatchSeconds: Double = 0.24
         public var positionSmoothAlpha: Float = 0.55
         public var depthSmoothAlpha: Float = 0.24
         public var spanSmoothAlpha: Float = 0.42
@@ -452,6 +462,8 @@ public final class HandGestureStateMachine {
 
             let canEngagePinch = s.pinchRatio < config.pinchEngageRatio
                 && s.isPinchPostureValid
+                && s.thumbTipConfidence >= config.minTipConfidenceForEngage
+                && s.indexTipConfidence >= config.minTipConfidenceForEngage
                 && s.pinchPoint.y >= config.minInteractY
 
             if let idx = bestIdx {
@@ -519,6 +531,23 @@ public final class HandGestureStateMachine {
         tracked = updated
     }
 
+    /// Maps Vision normalized 4:3 camera coordinates (`x: 0..1`, `y: 0 bottom..1 top`)
+    /// into optical waveguide display UV `[0.02..0.98]`, centered slightly below eye horizon
+    /// (`y = 0.43`) where hands naturally operate and spanning a wide ergonomic arm swing.
+    public static func mapCameraPointToDisplay(_ pt: Point2D) -> (Float, Float) {
+        let u = max(0.02, min(0.98, 0.5 + (pt.x - 0.50) * 1.45))
+        let v = max(0.02, min(0.98, 0.5 + (pt.y - 0.43) * 1.55))
+        return (u, v)
+    }
+
+    /// Returns whether any tracked hand near `pt` is currently confirmed pinched.
+    public func isTrackedPinched(near pt: Point2D) -> Bool {
+        for h in tracked where h.smoothedPinch.distance(to: pt) < 0.16 {
+            if h.isPinched { return true }
+        }
+        return false
+    }
+
     private func buildOverlay(
         gesture: SpatialProtocol.HandOverlayGesture,
         targetPanel: UInt8,
@@ -532,27 +561,20 @@ public final class HandGestureStateMachine {
         ov.interactionLocked = interactionLocked
         ov.showChrome = !interactionLocked
 
-        func mapToDisplay(_ pt: Point2D) -> (Float, Float) {
-            // Map ergonomic central ~55°x42° of the 92° camera into [0.04, 0.96] of waveguide
-            let u = max(0.04, min(0.96, 0.5 + (pt.x - 0.5) * 1.75))
-            let v = max(0.04, min(0.96, 0.5 + (pt.y - 0.5) * 1.75))
-            return (u, v)
-        }
-
         func pinchVisual(_ h: TrackedHand) -> Float {
             if h.isPinched { return 1.0 }
-            let raw = (0.60 - h.pinchRatio) / (0.60 - config.pinchEngageRatio)
-            return max(0.0, min(0.80, raw))
+            let raw = (0.45 - h.pinchRatio) / (0.45 - config.pinchEngageRatio)
+            return max(0.0, min(0.75, raw))
         }
 
         if tracked.count >= 1 {
-            let (u, v) = mapToDisplay(tracked[0].smoothedPinch)
+            let (u, v) = Self.mapCameraPointToDisplay(tracked[0].smoothedPinch)
             ov.hand0U = u
             ov.hand0V = v
             ov.hand0Pinch = pinchVisual(tracked[0])
         }
         if tracked.count >= 2 {
-            let (u, v) = mapToDisplay(tracked[1].smoothedPinch)
+            let (u, v) = Self.mapCameraPointToDisplay(tracked[1].smoothedPinch)
             ov.hand1U = u
             ov.hand1V = v
             ov.hand1Pinch = pinchVisual(tracked[1])

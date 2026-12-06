@@ -20,6 +20,26 @@ struct HandOverlayData {
     bool showChrome = true;
 };
 
+struct HandSkeletonJoint {
+    float u = 0.0f;
+    float v = 0.0f;
+    float conf = 0.0f;
+};
+
+struct HandSkeletonHand {
+    std::array<HandSkeletonJoint, 21> joints{};
+    float pinchRatio = 1.0f;
+    float thumbConf = 0.0f;
+    float indexConf = 0.0f;
+    float stateCode = 0.0f; // 0=open, 1=nearPinch, 2=pinched, 3=openPalm
+};
+
+struct HandSkeletonData {
+    bool visible = false;
+    int count = 0;
+    std::array<HandSkeletonHand, 2> hands{};
+};
+
 /// OpenGL ES 3.0 renderer designed for INMO Future additive optics (black = transparent).
 /// Renders world-locked 6DoF multi-screen panels with either:
 ///  - Zero-copy `GL_TEXTURE_EXTERNAL_OES` video frames from Android MediaCodec/SurfaceTexture, OR
@@ -57,16 +77,29 @@ public:
         float timeSec
     );
 
+    /// Renders live 21-joint Vision hand skeleton bones & color-coded fingertip dots directly on
+    /// the waveguide display for real-time gesture calibration & pinch diagnostics.
+    void renderHandSkeleton(
+        const HandSkeletonData& skel,
+        float uMin,
+        float uMax,
+        float vMin,
+        float vMax
+    );
+
 private:
     GLuint compileShader(GLenum type, const char* src);
     GLuint linkProgram(const char* vsSrc, const char* fsSrc);
 
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
+    GLuint skelVao_ = 0;
+    GLuint skelVbo_ = 0;
     GLuint standbyProg_ = 0;
     GLuint videoProg_ = 0;
     GLuint chromeProg_ = 0;
     GLuint handProg_ = 0;
+    GLuint skelProg_ = 0;
 
     // Standby shader uniforms
     GLint uStandbyMVP_ = -1;
@@ -95,6 +128,10 @@ private:
     GLint uHandSpan_ = -1;     // (uMin, uMax, vMin, vMax)
     GLint uHand0_ = -1;        // (u, v, pinch, fullAspect)
     GLint uHand1_ = -1;        // (u, v, pinch, lockedFlag)
+
+    // 21-Joint AR Hand Skeleton shader uniforms
+    GLint uSkelSpan_ = -1;     // (uMin, uMax, vMin, vMax)
+    GLint uSkelMode_ = -1;     // 0=lines, 1=circular points
 };
 
 } // namespace dsw

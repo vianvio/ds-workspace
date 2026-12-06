@@ -3,6 +3,7 @@
 #include <GLES2/gl2ext.h>
 #include <android/log.h>
 #include <cmath>
+#include <vector>
 
 #define LOG_TAG "DSW_GL"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -437,6 +438,42 @@ void main() {
 }
 )";
 
+// 21-Joint AR Hand Skeleton Debug Visualizer (bones + glowing color-coded joint dots)
+static const char* kSkelVS = R"(#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aUV;
+layout(location = 1) in vec3 aCol;
+layout(location = 2) in float aSize;
+uniform vec4 uSpan; // (uMin, uMax, vMin, vMax)
+out vec3 vCol;
+void main() {
+    float nx = (aUV.x - uSpan.x) / max(1e-5, uSpan.y - uSpan.x) * 2.0 - 1.0;
+    float ny = (aUV.y - uSpan.z) / max(1e-5, uSpan.w - uSpan.z) * 2.0 - 1.0;
+    gl_Position = vec4(nx, ny, 0.0, 1.0);
+    gl_PointSize = aSize;
+    vCol = aCol;
+}
+)";
+
+static const char* kSkelFS = R"(#version 300 es
+precision highp float;
+in vec3 vCol;
+uniform int uMode; // 0 = bone line, 1 = circular joint dot
+out vec4 fragColor;
+void main() {
+    if (uMode == 1) {
+        vec2 c = gl_PointCoord - vec2(0.5);
+        float d = length(c);
+        if (d > 0.5) discard;
+        float core = smoothstep(0.32, 0.14, d);
+        float ring = smoothstep(0.50, 0.34, d) * 0.55;
+        fragColor = vec4(clamp(vCol * (core + ring), 0.0, 1.0), 1.0);
+    } else {
+        fragColor = vec4(clamp(vCol, 0.0, 1.0), 1.0);
+    }
+}
+)";
+
 } // namespace
 
 GLuint GLRenderer::compileShader(GLenum type, const char* src) {
@@ -487,6 +524,7 @@ bool GLRenderer::init() {
     videoProg_ = linkProgram(kPanelVS, kVideoFS);
     chromeProg_ = linkProgram(kChromeVS, kChromeFS);
     handProg_ = linkProgram(kHandVS, kHandFS);
+    skelProg_ = linkProgram(kSkelVS, kSkelFS);
     if (!standbyProg_) {
         LOGE("Failed to build standby shader program");
         return false;
@@ -531,6 +569,11 @@ bool GLRenderer::init() {
         uHand1_    = glGetUniformLocation(handProg_, "uH1");
     }
 
+    if (skelProg_) {
+        uSkelSpan_ = glGetUniformLocation(skelProg_, "uSpan");
+        uSkelMode_ = glGetUniformLocation(skelProg_, "uMode");
+    }
+
     glGenVertexArrays(1, &vao_);
     glGenBuffers(1, &vbo_);
     glBindVertexArray(vao_);
@@ -541,16 +584,32 @@ bool GLRenderer::init() {
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
     glBindVertexArray(0);
+
+    glGenVertexArrays(1, &skelVao_);
+    glGenBuffers(1, &skelVbo_);
+    glBindVertexArray(skelVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, skelVbo_);
+    glBufferData(GL_ARRAY_BUFFER, 256 * 6 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(2 * sizeof(float)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(5 * sizeof(float)));
+    glBindVertexArray(0);
     return true;
 }
 
 void GLRenderer::shutdown() {
     if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
+    if (skelVbo_) { glDeleteBuffers(1, &skelVbo_); skelVbo_ = 0; }
+    if (skelVao_) { glDeleteVertexArrays(1, &skelVao_); skelVao_ = 0; }
     if (standbyProg_) { glDeleteProgram(standbyProg_); standbyProg_ = 0; }
     if (videoProg_) { glDeleteProgram(videoProg_); videoProg_ = 0; }
     if (chromeProg_) { glDeleteProgram(chromeProg_); chromeProg_ = 0; }
     if (handProg_) { glDeleteProgram(handProg_); handProg_ = 0; }
+    if (skelProg_) { glDeleteProgram(skelProg_); skelProg_ = 0; }
 }
 
 GLuint GLRenderer::createExternalVideoTexture() {
@@ -680,6 +739,127 @@ void GLRenderer::renderHandOverlay(
     glBindVertexArray(0);
     glUseProgram(0);
 
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+}
+
+void GLRenderer::renderHandSkeleton(
+    const HandSkeletonData& skel,
+    float uMin,
+    float uMax,
+    float vMin,
+    float vMax
+) {
+    if (!skel.visible || skel.count <= 0 || skelProg_ == 0 || skelVao_ == 0) return;
+
+    static constexpr int kBones[][2] = {
+        {0, 1}, {1, 2}, {2, 3}, {3, 4},       // Thumb
+        {0, 5}, {5, 6}, {6, 7}, {7, 8},       // Index
+        {0, 9}, {9, 10}, {10, 11}, {11, 12},  // Middle
+        {0, 13}, {13, 14}, {14, 15}, {15, 16},// Ring
+        {0, 17}, {17, 18}, {18, 19}, {19, 20},// Little
+        {5, 9}, {9, 13}, {13, 17}             // Palm arch
+    };
+
+    std::vector<float> lineVerts;
+    std::vector<float> ptVerts;
+    lineVerts.reserve(256 * 6);
+    ptVerts.reserve(64 * 6);
+
+    auto pushV = [](std::vector<float>& dst, float u, float v, float r, float g, float b, float sz) {
+        dst.push_back(u); dst.push_back(v);
+        dst.push_back(r); dst.push_back(g); dst.push_back(b);
+        dst.push_back(sz);
+    };
+
+    int nHands = std::min(2, skel.count);
+    for (int hi = 0; hi < nHands; ++hi) {
+        const auto& h = skel.hands[hi];
+        bool pinched  = (h.stateCode >= 1.5f && h.stateCode < 2.5f);
+        bool nearPin  = (h.stateCode >= 0.5f && h.stateCode < 1.5f);
+        bool openPalm = (h.stateCode >= 2.5f);
+
+        // 1. Anatomical bones
+        for (const auto& b : kBones) {
+            const auto& ja = h.joints[b[0]];
+            const auto& jb = h.joints[b[1]];
+            if (ja.conf < 0.18f || jb.conf < 0.18f) continue;
+            bool isThumbOrIndex = (b[1] <= 8);
+            float r = 0.22f, g = 0.78f, bl = 0.95f;
+            if (openPalm) {
+                r = 0.55f; g = 0.48f; bl = 1.00f;
+            } else if (isThumbOrIndex && pinched) {
+                r = 0.15f; g = 1.00f; bl = 0.58f;
+            } else if (isThumbOrIndex && nearPin) {
+                r = 1.00f; g = 0.84f; bl = 0.22f;
+            } else if (!isThumbOrIndex) {
+                r = 0.20f; g = 0.56f; bl = 0.72f;
+            }
+            pushV(lineVerts, ja.u, ja.v, r, g, bl, 1.0f);
+            pushV(lineVerts, jb.u, jb.v, r, g, bl, 1.0f);
+        }
+
+        // 2. Direct pinch gap indicator line connecting Thumb Tip (4) <-> Index Tip (8)
+        if (h.joints[4].conf >= 0.18f && h.joints[8].conf >= 0.18f) {
+            float r = pinched ? 0.15f : (nearPin ? 1.00f : 0.45f);
+            float g = pinched ? 1.00f : (nearPin ? 0.85f : 0.55f);
+            float bl = pinched ? 0.52f : (nearPin ? 0.18f : 0.65f);
+            pushV(lineVerts, h.joints[4].u, h.joints[4].v, r, g, bl, 1.0f);
+            pushV(lineVerts, h.joints[8].u, h.joints[8].v, r, g, bl, 1.0f);
+        }
+
+        // 3. All 21 joint dots (Thumb Tip & Index Tip highlighted larger + orange-red if low conf!)
+        for (int ji = 0; ji < 21; ++ji) {
+            const auto& j = h.joints[ji];
+            if (j.conf < 0.18f) continue;
+            bool isPinchTip = (ji == 4 || ji == 8);
+            bool isOtherTip = (ji == 12 || ji == 16 || ji == 20);
+            float sz = isPinchTip ? 18.0f : (isOtherTip ? 11.5f : 8.5f);
+            float r = 0.45f, g = 0.90f, bl = 1.00f;
+            if (isPinchTip) {
+                if (j.conf < 0.45f) {
+                    // Low confidence fingertip warning (orange-red): explains why pinch was rejected!
+                    r = 1.00f; g = 0.34f; bl = 0.18f;
+                } else if (pinched) {
+                    r = 0.16f; g = 1.00f; bl = 0.58f;
+                } else if (nearPin) {
+                    r = 1.00f; g = 0.88f; bl = 0.20f;
+                } else {
+                    r = 0.92f; g = 0.98f; bl = 1.00f;
+                }
+            } else if (openPalm && isOtherTip) {
+                r = 0.82f; g = 0.58f; bl = 1.00f;
+            }
+            pushV(ptVerts, j.u, j.v, r, g, bl, sz);
+        }
+    }
+
+    if (lineVerts.empty() && ptVerts.empty()) return;
+
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glUseProgram(skelProg_);
+    glUniform4f(uSkelSpan_, uMin, uMax, vMin, vMax);
+    glBindVertexArray(skelVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, skelVbo_);
+
+    if (!lineVerts.empty()) {
+        glLineWidth(3.0f);
+        glUniform1i(uSkelMode_, 0);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(lineVerts.size() * sizeof(float)),
+                     lineVerts.data(), GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lineVerts.size() / 6));
+    }
+    if (!ptVerts.empty()) {
+        glUniform1i(uSkelMode_, 1);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(ptVerts.size() * sizeof(float)),
+                     ptVerts.data(), GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(ptVerts.size() / 6));
+    }
+
+    glBindVertexArray(0);
+    glUseProgram(0);
     glDisable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
 }
