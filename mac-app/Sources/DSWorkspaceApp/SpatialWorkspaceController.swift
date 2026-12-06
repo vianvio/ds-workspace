@@ -100,6 +100,14 @@ final class SpatialWorkspaceController {
     func launchAndConnect(adbSerial: String?, glassesHost: String?) {
         if let serial = adbSerial, !serial.isEmpty, let adb = AgentBridge.findBinary(["adb"]) {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let wake = Process()
+                wake.executableURL = URL(fileURLWithPath: adb)
+                wake.arguments = ["-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"]
+                wake.standardOutput = Pipe()
+                wake.standardError = Pipe()
+                try? wake.run()
+                wake.waitUntilExit()
+
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: adb)
                 p.arguments = ["-s", serial, "shell", "am", "start", "-n", "dev.dsworkspace.spatial/.SpatialActivity"]

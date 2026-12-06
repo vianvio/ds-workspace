@@ -14,6 +14,7 @@ final class AgentBridge {
 
     var onStateChanged: ((ConnectionState) -> Void)?
     var onConnectionLost: ((String) -> Void)?
+    var onDiagnosticLog: ((String) -> Void)?
 
     private let lock = NSLock()
     private let moveLock = NSLock()
@@ -227,14 +228,51 @@ final class AgentBridge {
             // 1. Fast path: use already-online Wi-Fi device; otherwise invoke `dsw connect`
             var serial = self.pickOnlineSerial(adb: adb, preferWifiOnly: true)
             if serial == nil {
+                var dswOut = ""
                 if let dsw = Self.findBinary(["dsw"]) {
-                    _ = self.runProcess(dsw, ["connect"], timeout: 15.0)
+                    let (rc, out) = self.runProcess(dsw, ["connect"], timeout: 22.0)
+                    dswOut = out
+                    if rc != 0 || !out.isEmpty {
+                        self.onDiagnosticLog?("dsw connect rc=\(rc): \(out.replacingOccurrences(of: "\n", with: " | "))")
+                    }
                 }
                 serial = self.pickOnlineSerial(adb: adb, preferWifiOnly: false)
+
+                // Self-heal stale adb daemon poisoned by macOS Local Network privacy (EHOSTUNREACH)
+                // by restarting adb directly from DSWorkspace.app (which holds Local Network permission).
+                let lowerOut = dswOut.lowercased()
+                if serial == nil && (
+                    lowerOut.contains("no route to host")
+                        || lowerOut.contains("operation not permitted")
+                        || lowerOut.contains("host is down")
+                ) {
+                    self.onDiagnosticLog?("Restarting adb server under DSWorkspace.app to restore macOS Local Network access")
+                    _ = self.runProcess(adb, ["kill-server"], timeout: 6.0)
+                    Thread.sleep(forTimeInterval: 0.3)
+                    _ = self.runProcess(adb, ["start-server"], timeout: 10.0)
+                    Thread.sleep(forTimeInterval: 0.5)
+                    if let dsw = Self.findBinary(["dsw"]) {
+                        let (rc2, out2) = self.runProcess(dsw, ["connect"], timeout: 20.0)
+                        self.onDiagnosticLog?("dsw connect retry rc=\(rc2): \(out2.replacingOccurrences(of: "\n", with: " | "))")
+                    }
+                    serial = self.pickOnlineSerial(adb: adb, preferWifiOnly: false)
+                }
+
+                // Brief poll in case USB ADB is finishing FUNCTIONFS_BIND re-enumeration after adbd restart
+                if serial == nil {
+                    for _ in 0..<5 {
+                        Thread.sleep(forTimeInterval: 0.5)
+                        if let found = self.pickOnlineSerial(adb: adb, preferWifiOnly: false) {
+                            serial = found
+                            break
+                        }
+                    }
+                }
             }
 
             guard let serial else {
                 let msg = "未检测到在线眼镜（请唤醒眼镜或插一次 USB 后重试）"
+                self.onDiagnosticLog?("connectAsync failed: \(msg)")
                 self.setState(.disconnected(msg))
                 completion?(false, msg)
                 return

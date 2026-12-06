@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import socket
 import subprocess
 import time
 from dataclasses import dataclass
@@ -196,6 +197,80 @@ def ping_rtt_ms(ip: str, timeout_sec: float = 1.5) -> Optional[float]:
     return float(m.group(1)) if m else 0.0
 
 
+def tcp_port_reachable(ip: str, port: int, timeout_sec: float = 1.2) -> bool:
+    """Return True if a direct TCP handshake to (ip, port) succeeds from this process."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout_sec):
+            return True
+    except OSError:
+        return False
+
+
+def _is_local_network_block_error(output: str) -> bool:
+    """Detect macOS Local Network privacy denial on a stale adb fork-server."""
+    lower = output.lower()
+    return (
+        "no route to host" in lower
+        or "host is down" in lower
+        or "operation not permitted" in lower
+        or "permission denied" in lower
+    )
+
+
+def restart_adb_server() -> None:
+    """Restart the local adb daemon so it inherits the caller's macOS Local Network trust."""
+    adb_run(["kill-server"], timeout=6.0)
+    time.sleep(0.3)
+    adb_run(["start-server"], timeout=10.0)
+    time.sleep(0.5)
+
+
+def wait_for_device(
+    serial: str,
+    timeout_sec: float = 5.0,
+    poll_interval: float = 0.4,
+) -> Optional[AdbDevice]:
+    """Poll `adb devices -l` until `serial` returns to `device` state."""
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        dev = select_device(list_devices(), explicit_serial=serial)
+        if dev:
+            return dev
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(poll_interval)
+
+
+def _adb_connect_with_recovery(
+    ip: str,
+    port: int,
+    state: DeviceState,
+    timeout: float = 8.0,
+) -> Tuple[Optional[AdbDevice], str]:
+    """Connect to ip:port via ADB, clearing stale offline entries and auto-healing
+    a macOS Local Network-blocked adb fork-server when TCP is directly reachable."""
+    endpoint = f"{ip}:{port}"
+    existing = [d for d in list_devices() if d.serial == endpoint]
+    if existing and existing[0].state != "device":
+        adb_run(["disconnect", endpoint], timeout=5.0)
+
+    proc = adb_run(["connect", endpoint], timeout=timeout)
+    out = (proc.stdout + proc.stderr).strip()
+    dev = select_device(list_devices(), explicit_serial=endpoint, state=state)
+    if dev:
+        return dev, out
+
+    if _is_local_network_block_error(out) and tcp_port_reachable(ip, port, timeout_sec=1.5):
+        restart_adb_server()
+        proc = adb_run(["connect", endpoint], timeout=timeout)
+        out = (proc.stdout + proc.stderr).strip()
+        dev = select_device(list_devices(), explicit_serial=endpoint, state=state)
+        if dev:
+            return dev, out
+
+    return None, out
+
+
 def get_device_wlan_info(serial: str) -> Tuple[Optional[str], Optional[str]]:
     """Return (ip, normalized_mac) from device wlan0 / wifi status."""
     ip: Optional[str] = None
@@ -325,10 +400,7 @@ def connect_wireless(
     # 1. If explicit IP requested, try connecting directly first.
     if ip:
         endpoint = f"{ip}:{target_port}"
-        proc = adb_run(["connect", endpoint], timeout=10.0)
-        out = (proc.stdout + proc.stderr).strip()
-        devices = list_devices()
-        dev = select_device(devices, explicit_serial=endpoint, state=state)
+        dev, out = _adb_connect_with_recovery(ip, target_port, state, timeout=10.0)
         if dev:
             state.last_ip = ip
             state.wifi_port = target_port
@@ -336,7 +408,7 @@ def connect_wireless(
             return dev.serial, f"已通过 Wi-Fi 连接 ({dev.serial})"
         raise AdbError(f"无法无线连接到 {endpoint}: {out}")
 
-    # 2. If USB is connected, wake glasses, grab wlan0 IP, enable tcpip 5555, and connect!
+    # 2. If USB is connected, wake glasses, grab wlan0 IP, enable tcpip 5555 only if needed, and connect!
     usb_dev = select_device(devices, transport="usb", state=state)
     wifi_dev = select_device(devices, transport="wifi", state=state)
 
@@ -353,11 +425,23 @@ def connect_wireless(
                 update_state_from_device(wifi_dev.serial, state)
                 return wifi_dev.serial, f"无线调试已在线 ({wifi_dev.serial})，可随时拔线"
 
-            adb_run(["tcpip", str(target_port)], serial=usb_dev.serial, timeout=10.0, check=True)
-            time.sleep(1.5)
-            adb_run(["connect", endpoint], timeout=10.0)
-            devices = list_devices()
-            new_wifi = select_device(devices, explicit_serial=endpoint, state=state)
+            # Fast path: if adbd is already listening on target_port, connect directly
+            # without running `adb tcpip` (which restarts adbd and drops USB for ~2.5s).
+            current_tcp_port = adb_shell("getprop service.adb.tcp.port", serial=usb_dev.serial, timeout=5.0)
+            new_wifi: Optional[AdbDevice] = None
+            if current_tcp_port == str(target_port) or tcp_port_reachable(wlan_ip, target_port, timeout_sec=0.8):
+                new_wifi, _ = _adb_connect_with_recovery(wlan_ip, target_port, state, timeout=8.0)
+
+            did_tcpip = False
+            if not new_wifi:
+                adb_run(["tcpip", str(target_port)], serial=usb_dev.serial, timeout=10.0, check=True)
+                did_tcpip = True
+                for attempt in range(2):
+                    time.sleep(1.5 if attempt == 0 else 1.0)
+                    new_wifi, _ = _adb_connect_with_recovery(wlan_ip, target_port, state, timeout=8.0)
+                    if new_wifi:
+                        break
+
             if new_wifi:
                 state.last_ip = wlan_ip
                 state.wifi_port = target_port
@@ -367,11 +451,16 @@ def connect_wireless(
                     f"已从 USB ({usb_dev.serial}) 自动切换至无线调试 ({new_wifi.serial})，现在可以拔掉 USB 线",
                 )
 
-        # Fallback to USB if glasses have no Wi-Fi IP yet
+            # `adb tcpip` restarts adbd and briefly disconnects USB (~2-4s for FUNCTIONFS_BIND).
+            # Wait for USB to re-enumerate so downstream callers never see an empty device list.
+            if did_tcpip:
+                wait_for_device(usb_dev.serial, timeout_sec=5.0)
+
+        # Fallback to USB if glasses have no Wi-Fi IP or Wi-Fi ADB could not connect
         update_state_from_device(usb_dev.serial, state)
         return (
             usb_dev.serial,
-            f"已通过 USB 连接 ({usb_dev.serial})；未检测到眼镜 Wi-Fi IP，暂未切无线",
+            f"已通过 USB 连接 ({usb_dev.serial})；无线调试暂未连上，已保留 USB 通道",
         )
 
     # 3. No USB: check if Wi-Fi ADB is already attached and alive.
@@ -396,15 +485,13 @@ def connect_wireless(
     errors: List[str] = []
     for cand_ip in candidate_ips:
         endpoint = f"{cand_ip}:{target_port}"
-        proc = adb_run(["connect", endpoint], timeout=8.0)
-        devices = list_devices()
-        dev = select_device(devices, explicit_serial=endpoint, state=state)
+        dev, out = _adb_connect_with_recovery(cand_ip, target_port, state, timeout=8.0)
         if dev:
             state.last_ip = cand_ip
             state.wifi_port = target_port
             update_state_from_device(dev.serial, state)
             return dev.serial, f"已自动重连无线调试 ({dev.serial})"
-        errors.append(f"{endpoint}: {(proc.stdout + proc.stderr).strip()}")
+        errors.append(f"{endpoint}: {out}")
 
     hint = (
         "未能连接到眼镜。\n"

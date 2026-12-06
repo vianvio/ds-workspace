@@ -9,6 +9,8 @@ from unittest import mock
 
 from ds_workspace.adb import (
     AdbDevice,
+    _adb_connect_with_recovery,
+    connect_wireless,
     normalize_mac,
     parse_adb_devices,
     parse_arp_table,
@@ -175,6 +177,77 @@ class TestParsers(unittest.TestCase):
             win = build_scrcpy_cmd("192.168.1.50:5555", mode="window", display_id=28)
             self.assertIn("--display-id=28", win)
             self.assertIn("--mouse=sdk", win)
+
+    def test_adb_connect_restarts_daemon_on_local_network_block(self) -> None:
+        state = DeviceState(last_ip="192.168.1.50", wifi_port=5555)
+        wifi_dev = AdbDevice(serial="192.168.1.50:5555", state="device", model="IMA301")
+
+        class FakeProc:
+            def __init__(self, stdout: str, stderr: str = "", returncode: int = 0) -> None:
+                self.stdout = stdout
+                self.stderr = stderr
+                self.returncode = returncode
+
+        list_side_effects = [
+            [],            # pre-check for stale offline entry
+            [],            # first connect failed (stale adb daemon blocked by Local Network)
+            [wifi_dev],    # second connect after restart_adb_server succeeds
+        ]
+        adb_side_effects = [
+            FakeProc("failed to connect to '192.168.1.50:5555': No route to host"),
+            FakeProc("connected to 192.168.1.50:5555"),
+        ]
+        with (
+            mock.patch("ds_workspace.adb.list_devices", side_effect=list_side_effects),
+            mock.patch("ds_workspace.adb.adb_run", side_effect=adb_side_effects),
+            mock.patch("ds_workspace.adb.tcp_port_reachable", return_value=True),
+            mock.patch("ds_workspace.adb.restart_adb_server") as restart_mock,
+        ):
+            dev, _ = _adb_connect_with_recovery("192.168.1.50", 5555, state)
+            self.assertIsNotNone(dev)
+            assert dev is not None
+            self.assertEqual(dev.serial, "192.168.1.50:5555")
+            restart_mock.assert_called_once()
+
+    def test_usb_connect_skips_tcpip_when_port_already_active(self) -> None:
+        state = DeviceState(usb_serial="INMO_SAMPLE_SN01", wifi_port=5555)
+        usb_dev = AdbDevice(serial="INMO_SAMPLE_SN01", state="device", model="IMA301")
+        wifi_dev = AdbDevice(serial="192.168.1.50:5555", state="device", model="IMA301")
+
+        with (
+            mock.patch("ds_workspace.adb.load_state", return_value=state),
+            mock.patch("ds_workspace.adb.list_devices", return_value=[usb_dev]),
+            mock.patch("ds_workspace.adb.adb_shell", side_effect=["", "5555"]),
+            mock.patch("ds_workspace.adb.get_device_wlan_info", return_value=("192.168.1.50", "aa:bb:cc:40:24:14")),
+            mock.patch("ds_workspace.adb._adb_connect_with_recovery", return_value=(wifi_dev, "connected")),
+            mock.patch("ds_workspace.adb.adb_run") as adb_run_mock,
+            mock.patch("ds_workspace.adb.update_state_from_device", return_value=state),
+        ):
+            serial, summary = connect_wireless()
+            self.assertEqual(serial, "192.168.1.50:5555")
+            self.assertIn("无线调试", summary)
+            # Must NOT call `adb tcpip` when service.adb.tcp.port is already 5555 and direct connect works
+            adb_run_mock.assert_not_called()
+
+    def test_usb_fallback_waits_for_usb_reenumeration_after_tcpip(self) -> None:
+        state = DeviceState(usb_serial="INMO_SAMPLE_SN01", wifi_port=5555)
+        usb_dev = AdbDevice(serial="INMO_SAMPLE_SN01", state="device", model="IMA301")
+
+        with (
+            mock.patch("ds_workspace.adb.load_state", return_value=state),
+            mock.patch("ds_workspace.adb.list_devices", return_value=[usb_dev]),
+            mock.patch("ds_workspace.adb.adb_shell", side_effect=["", ""]),
+            mock.patch("ds_workspace.adb.get_device_wlan_info", return_value=("192.168.1.50", "aa:bb:cc:40:24:14")),
+            mock.patch("ds_workspace.adb.tcp_port_reachable", return_value=False),
+            mock.patch("ds_workspace.adb.adb_run"),
+            mock.patch("ds_workspace.adb.time.sleep"),
+            mock.patch("ds_workspace.adb._adb_connect_with_recovery", return_value=(None, "failed")),
+            mock.patch("ds_workspace.adb.wait_for_device", return_value=usb_dev) as wait_mock,
+            mock.patch("ds_workspace.adb.update_state_from_device", return_value=state),
+        ):
+            serial, _ = connect_wireless()
+            self.assertEqual(serial, "INMO_SAMPLE_SN01")
+            wait_mock.assert_called_once_with("INMO_SAMPLE_SN01", timeout_sec=5.0)
 
 
 if __name__ == "__main__":

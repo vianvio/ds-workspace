@@ -217,10 +217,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func wireCallbacks() {
+        bridge.onDiagnosticLog = { msg in
+            AppLog.info("Bridge: \(msg)")
+        }
+
         bridge.onStateChanged = { [weak self] newState in
             guard let self else { return }
             switch newState {
             case .disconnected(let reason):
+                AppLog.info("Bridge disconnected: \(reason)")
                 self.statusMenuItem.title = "状态：未连接（\(reason)）"
                 self.captureEngine.setCapturing(false)
             case .connecting(let msg):
@@ -566,7 +571,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bridge.connectAsync { [weak self] ok, msg in
             guard let self else { return }
             if !ok {
-                self.hud.show(title: "⚠️ 连接失败", subtitle: msg, accent: .systemOrange, duration: 2.5)
+                DispatchQueue.main.async {
+                    self.hud.show(title: "⚠️ 连接失败", subtitle: msg, accent: .systemOrange, duration: 2.5)
+                }
             }
         }
     }
@@ -794,11 +801,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onLaunchSpatial() {
         if spatialController.client.isConnected {
             spatialController.disconnect()
-        } else {
+            return
+        }
+        if let serial = bridge.currentSerial, !serial.isEmpty {
             spatialController.launchAndConnect(
-                adbSerial: bridge.currentSerial,
+                adbSerial: serial,
                 glassesHost: bridge.currentGlassesHost
             )
+            return
+        }
+        // Bridge is disconnected (e.g., after glasses slept overnight): auto-reconnect bridge first, then launch 6DoF.
+        hud.show(title: "⏳ 正在连接眼镜并启动 6DoF 空间…", subtitle: nil, accent: .systemCyan, duration: 2.0)
+        bridge.connectAsync { [weak self] ok, msg in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if ok {
+                    self.spatialController.launchAndConnect(
+                        adbSerial: self.bridge.currentSerial,
+                        glassesHost: self.bridge.currentGlassesHost
+                    )
+                } else {
+                    self.hud.show(title: "⚠️ 6DoF 启动失败", subtitle: msg, accent: .systemOrange, duration: 2.5)
+                }
+            }
         }
     }
 
