@@ -31,9 +31,10 @@ final class SpatialStreamClient {
     private var lastSerial: String?
     private var activeSerialForForward: String?
 
-    // Per-panel pending video frame count so slow Wi-Fi never builds latency backlog
+    // Per-panel pending video frame count & audio queue guard so slow Wi-Fi never builds latency backlog
     private let dropLock = NSLock()
     private var queuedFramesPerPanel: [UInt8: Int] = [:]
+    private var queuedAudioFrames: Int = 0
 
     var isConnected: Bool {
         stateLock.lock()
@@ -223,6 +224,11 @@ final class SpatialStreamClient {
         sockFD = -1
         stateLock.unlock()
 
+        dropLock.lock()
+        queuedFramesPerPanel.removeAll()
+        queuedAudioFrames = 0
+        dropLock.unlock()
+
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
@@ -340,12 +346,40 @@ final class SpatialStreamClient {
     }
 
     func sendRenderMode(_ mode: SpatialProtocol.RenderMode) {
+        // Unified OpenXR SixDof engine switches FPGA display mode live via xrSetBinocularDisplayModeINMO
+        // with zero disconnect or session restart.
         let pkt = SpatialProtocol.setRenderModePacket(mode: mode, seq: nextSeq())
         sendControlPacket(pkt)
-        // Glasses restart EGL/OpenXR cleanly (~0.4s); proactively reconnect shortly after so streams resume fast.
-        ctrlQueue.asyncAfter(deadline: .now() + 1.1) { [weak self] in
-            guard let self, self.autoReconnectEnabled, !self.isConnected else { return }
-            self.connectSync(glassesHost: self.lastHost, adbSerial: self.lastSerial, silentIfUnavailable: true)
+    }
+
+    func sendAudioConfig(sampleRate: UInt32, channels: UInt16, bitsPerSample: UInt16) {
+        let pkt = SpatialProtocol.audioConfigPacket(
+            sampleRate: sampleRate, channels: channels, bitsPerSample: bitsPerSample, seq: nextSeq()
+        )
+        sendControlPacket(pkt)
+    }
+
+    func sendAudioData(_ pcm: Data) {
+        guard isConnected, !pcm.isEmpty else { return }
+
+        dropLock.lock()
+        if queuedAudioFrames >= 4 {
+            // Drop excess audio packet so audio never builds lag or starves video frames
+            dropLock.unlock()
+            return
+        }
+        queuedAudioFrames += 1
+        dropLock.unlock()
+
+        let pkt = SpatialProtocol.audioDataPacket(pcmData: pcm, seq: nextSeq())
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.dropLock.lock()
+                self.queuedAudioFrames = max(0, self.queuedAudioFrames - 1)
+                self.dropLock.unlock()
+            }
+            self.writePacketLockedOnSendQueue(pkt)
         }
     }
 

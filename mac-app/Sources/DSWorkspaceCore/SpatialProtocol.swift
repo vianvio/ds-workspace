@@ -18,6 +18,8 @@ public enum SpatialProtocol {
         case setRenderMode   = 0x16
         case videoConfig     = 0x20
         case videoFrame      = 0x21
+        case audioConfig     = 0x22
+        case audioData       = 0x23
     }
 
     public enum WorkspaceLayoutMode: UInt32, Equatable {
@@ -187,6 +189,26 @@ public enum SpatialProtocol {
             seq: seq,
             payload: annexBData
         )
+    }
+
+    public static func audioConfigPacket(
+        sampleRate: UInt32 = 48_000,
+        channels: UInt16 = 2,
+        bitsPerSample: UInt16 = 16,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 8)
+        appendLE(&payload, sampleRate)
+        appendLE(&payload, channels)
+        appendLE(&payload, bitsPerSample)
+        return pack(type: .audioConfig, panelId: 0, flags: 0, seq: seq, payload: payload)
+    }
+
+    public static func audioDataPacket(
+        pcmData: Data,
+        seq: UInt32 = 0
+    ) -> Data {
+        pack(type: .audioData, panelId: 0, flags: 0, seq: seq, payload: pcmData)
     }
 
     public static func parsePong(header: Data, payload: Data) -> PongTelemetry? {

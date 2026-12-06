@@ -89,5 +89,15 @@ final class SpatialProtocolTests: XCTestCase {
         XCTAssertEqual(mode.count, 16)
         XCTAssertEqual(mode[2], SpatialProtocol.MsgType.setRenderMode.rawValue)
         XCTAssertEqual(mode[4], 0)
+
+        let acfg = SpatialProtocol.audioConfigPacket(sampleRate: 48_000, channels: 2, bitsPerSample: 16, seq: 45)
+        XCTAssertEqual(acfg.count, 16 + 8)
+        XCTAssertEqual(acfg[2], SpatialProtocol.MsgType.audioConfig.rawValue)
+        XCTAssertEqual(acfg[8], 8)
+
+        let pcm = Data([0x01, 0x02, 0x03, 0x04])
+        let adat = SpatialProtocol.audioDataPacket(pcmData: pcm, seq: 46)
+        XCTAssertEqual(adat.count, 16 + 4)
+        XCTAssertEqual(adat[2], SpatialProtocol.MsgType.audioData.rawValue)
     }
 }

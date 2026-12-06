@@ -7,7 +7,6 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <android/looper.h>
-#include <android/native_window_jni.h>
 #include <android/sensor.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -40,12 +39,15 @@
 
 namespace {
 
-// INMO Future vendor OpenXR extension (`XR_INMO_tracking_control`):
-// Verified directly in libinmoxrruntime.so: _Z29InmoXR_SetInitialTrackingModeP12XrInstance_Ti
-// mode 0 = SixDof (Visual VIO SLAM), mode 1 = ThreeDof (IMU only)
+// INMO Future vendor OpenXR extensions verified directly in libinmoxrruntime.so:
+// 1. `XR_INMO_tracking_control`: mode 0 = SixDof (Visual VIO SLAM), mode 1 = ThreeDof (IMU only)
+// 2. `XR_INMO_display_control`:  xrSetBinocularDisplayModeINMO(session, enabled)
+//      enabled = XR_FALSE -> FPGA 2D binocular-same full 1920x1080 (2x horizontal sharpness!)
+//      enabled = XR_TRUE  -> FPGA 3D half-SBS binocular stereo (960x1080 per eye)
 using PFN_xrSetInitialTrackingModeINMO = XrResult(XRAPI_PTR*)(XrInstance instance, int32_t mode);
 using PFN_xrStartTrackingWithModeINMO  = XrResult(XRAPI_PTR*)(XrSession session, int32_t mode);
 using PFN_xrGetTrackingModeINMO        = XrResult(XRAPI_PTR*)(XrSession session, int32_t* outMode);
+using PFN_xrSetBinocularDisplayModeINMO = XrResult(XRAPI_PTR*)(XrSession session, XrBool32 enabled);
 
 struct SwapchainTarget {
     XrSwapchain handle = XR_NULL_HANDLE;
@@ -66,7 +68,7 @@ struct HeadSnapshot {
 
 class OpenXREngine {
 public:
-    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj, jobject surfaceObj, jint renderMode) {
+    void start(JavaVM* vm, jobject activityObj, jobject appCtxObj, jobject /*surfaceObj*/, jint renderMode) {
         std::lock_guard<std::mutex> lk(lifeMu_);
         // If previous threads exited asynchronously (e.g., after XR_SESSION_STATE_LOSS_PENDING),
         // join and reset them cleanly before starting a fresh session!
@@ -74,13 +76,11 @@ public:
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
         if (sensorThread_.joinable()) sensorThread_.join();
-        if (nativeWindow_) {
-            ANativeWindow_release(nativeWindow_);
-            nativeWindow_ = nullptr;
-        }
 
         vm_ = vm;
-        renderMode_ = (renderMode == 1) ? 1 : 0; // 0 = Native Full-HD 1920x1080, 1 = OpenXR 6DoF Stereo
+        renderMode_.store((renderMode == 1) ? 1 : 0); // 0 = True 6DoF Full-HD 1920x1080, 1 = OpenXR 6DoF Stereo 3D
+        appliedDisplayMode_ = -1;
+        displayModeRetryCount_ = 0;
         JNIEnv* env = nullptr;
         if (vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK && env) {
             if (!appContextGlobal_ && appCtxObj) {
@@ -95,17 +95,11 @@ public:
             onUpdateVideoTexMethod_    = env->GetMethodID(activityClassGlobal_, "onNativeUpdateVideoTextures", "()V");
             onVideoConfigMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeVideoConfig", "(IIII[B)V");
             onVideoFrameMethod_        = env->GetMethodID(activityClassGlobal_, "onNativeVideoFrame", "(II[B)V");
+            onAudioConfigMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeAudioConfig", "(III)V");
+            onAudioDataMethod_         = env->GetMethodID(activityClassGlobal_, "onNativeAudioData", "([B)V");
             onFocusedOnceMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeSixDofFocused", "()V");
             onKeepScreenOnMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeKeepScreenOnChanged", "(Z)V");
             onRequestRenderModeMethod_ = env->GetMethodID(activityClassGlobal_, "onNativeRequestRenderMode", "(I)V");
-            if (renderMode_ == 0 && surfaceObj) {
-                nativeWindow_ = ANativeWindow_fromSurface(env, surfaceObj);
-            }
-        }
-
-        if (renderMode_ == 0 && !nativeWindow_) {
-            LOGE("Full-HD 1080p mode requested without valid Surface; waiting for surface");
-            return;
         }
 
         sessionState_ = XR_SESSION_STATE_UNKNOWN;
@@ -122,13 +116,10 @@ public:
         running_.store(true);
         sensorThread_ = std::thread(&OpenXREngine::qtiSensorLoop, this);
         netThread_ = std::thread(&OpenXREngine::netServerLoop, this);
-        if (renderMode_ == 0) {
-            LOGI("Starting Native Full-HD 1920x1080 Binocular-Same Spatial Engine (200Hz QTI zero-drift)");
-            renderThread_ = std::thread(&OpenXREngine::fullHdLoop, this);
-        } else {
-            LOGI("Starting OpenXR SixDof Stereo Engine (960x1080 Half-SBS + VIO SLAM)");
-            renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
-        }
+        LOGI("Starting Unified OpenXR SixDof Engine (mode=%d: %s)",
+             renderMode_.load(),
+             renderMode_.load() == 0 ? "True 6DoF Full-HD 1920x1080" : "True 6DoF Stereo 3D 960x1080");
+        renderThread_ = std::thread(&OpenXREngine::xrLoop, this);
     }
 
     void stop() {
@@ -143,10 +134,6 @@ public:
         if (renderThread_.joinable()) renderThread_.join();
         if (netThread_.joinable()) netThread_.join();
         if (sensorThread_.joinable()) sensorThread_.join();
-        if (nativeWindow_) {
-            ANativeWindow_release(nativeWindow_);
-            nativeWindow_ = nullptr;
-        }
 
         if (vm_) {
             JNIEnv* env = nullptr;
@@ -221,227 +208,6 @@ private:
         return true;
     }
 
-    bool initWindowEGL(int32_t& outWidth, int32_t& outHeight) {
-        if (!nativeWindow_) return false;
-        eglDisplay_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (eglDisplay_ == EGL_NO_DISPLAY) {
-            LOGE("Window eglGetDisplay failed");
-            return false;
-        }
-        EGLint major = 0, minor = 0;
-        if (!eglInitialize(eglDisplay_, &major, &minor)) {
-            LOGE("Window eglInitialize failed");
-            return false;
-        }
-        const EGLint cfgAttribs[] = {
-            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-            EGL_RED_SIZE, 8,
-            EGL_GREEN_SIZE, 8,
-            EGL_BLUE_SIZE, 8,
-            EGL_ALPHA_SIZE, 8,
-            EGL_DEPTH_SIZE, 24,
-            EGL_NONE
-        };
-        EGLint numCfg = 0;
-        if (!eglChooseConfig(eglDisplay_, cfgAttribs, &eglConfig_, 1, &numCfg) || numCfg < 1) {
-            LOGE("Window eglChooseConfig failed (numCfg=%d)", numCfg);
-            return false;
-        }
-        const EGLint ctxAttribs[] = {
-            EGL_CONTEXT_CLIENT_VERSION, 3,
-            EGL_NONE
-        };
-        eglContext_ = eglCreateContext(eglDisplay_, eglConfig_, EGL_NO_CONTEXT, ctxAttribs);
-        if (eglContext_ == EGL_NO_CONTEXT) {
-            LOGE("Window eglCreateContext failed (err=0x%x)", eglGetError());
-            return false;
-        }
-        eglSurface_ = eglCreateWindowSurface(eglDisplay_, eglConfig_, nativeWindow_, nullptr);
-        if (eglSurface_ == EGL_NO_SURFACE) {
-            LOGE("eglCreateWindowSurface failed (err=0x%x)", eglGetError());
-            return false;
-        }
-        if (!eglMakeCurrent(eglDisplay_, eglSurface_, eglSurface_, eglContext_)) {
-            LOGE("Window eglMakeCurrent failed");
-            return false;
-        }
-        eglSwapInterval(eglDisplay_, 1);
-        EGLint w = 0, h = 0;
-        eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &w);
-        eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &h);
-        outWidth = w > 0 ? w : 1920;
-        outHeight = h > 0 ? h : 1080;
-        LOGI("Native Full-HD EGL window ready: %dx%d | GPU: %s",
-             outWidth, outHeight, glGetString(GL_RENDERER));
-        return true;
-    }
-
-    void updateStillnessWakeLock(
-        JNIEnv* env,
-        bool qtiReady,
-        bool resetAnchor,
-        std::chrono::steady_clock::time_point nowClock
-    ) {
-        if (!qtiReady) return;
-        dsw::Quat curQti;
-        {
-            std::lock_guard<std::mutex> qlk(qtiQuatMu_);
-            curQti = qtiQuat_;
-        }
-        if (!stillAnchorValid_ || resetAnchor) {
-            stillAnchorQti_ = curQti;
-            lastMotionTime_ = nowClock;
-            stillAnchorValid_ = true;
-            return;
-        }
-        float dotVal = std::fabs(
-            curQti.x * stillAnchorQti_.x + curQti.y * stillAnchorQti_.y +
-            curQti.z * stillAnchorQti_.z + curQti.w * stillAnchorQti_.w
-        );
-        float angleDeg = 2.0f * std::acos(std::clamp(dotVal, 0.0f, 1.0f)) * 57.2958f;
-        float thresholdDeg = screenKeepOnActive_ ? 0.50f : 3.00f;
-        if (angleDeg > thresholdDeg) {
-            stillAnchorQti_ = curQti;
-            lastMotionTime_ = nowClock;
-            if (!screenKeepOnActive_) {
-                screenKeepOnActive_ = true;
-                LOGI("Significant motion detected (%.2f deg) — re-enabling FLAG_KEEP_SCREEN_ON", angleDeg);
-                if (env && activityGlobal_ && onKeepScreenOnMethod_) {
-                    env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_TRUE);
-                }
-            }
-        } else if (screenKeepOnActive_) {
-            auto stillSec = std::chrono::duration_cast<std::chrono::seconds>(nowClock - lastMotionTime_).count();
-            if (stillSec >= 20) {
-                screenKeepOnActive_ = false;
-                LOGI("Glasses stationary for %llds — releasing FLAG_KEEP_SCREEN_ON for auto-sleep",
-                     static_cast<long long>(stillSec));
-                if (env && activityGlobal_ && onKeepScreenOnMethod_) {
-                    env->CallVoidMethod(activityGlobal_, onKeepScreenOnMethod_, JNI_FALSE);
-                }
-            }
-        }
-    }
-
-    /// Native Full-HD 1920x1080 Binocular-Same Spatial Render Loop (2.0x horizontal resolution vs OpenXR Half-SBS!).
-    /// Driven by 200Hz Qualcomm Hexagon DSP `ASENSOR_TYPE_GAME_ROTATION_VECTOR` (verified 0.000 deg yaw drift
-    /// on INMO Future hardware, zero camera thermal overhead, instant startup, crisp 1:1 square pixels).
-    void fullHdLoop() {
-        JNIEnv* env = nullptr;
-        if (vm_->AttachCurrentThread(&env, nullptr) != JNI_OK) {
-            LOGE("AttachCurrentThread failed for fullHdLoop");
-            return;
-        }
-
-        int32_t winW = 1920, winH = 1080;
-        if (!initWindowEGL(winW, winH)) {
-            LOGE("Full-HD EGL initialization failed");
-            vm_->DetachCurrentThread();
-            return;
-        }
-        if (!renderer_.init()) {
-            LOGE("GLRenderer init failed in Full-HD mode");
-            shutdownEGL();
-            vm_->DetachCurrentThread();
-            return;
-        }
-        for (int p = 0; p < dsw::kMaxSpatialPanels; ++p) {
-            GLuint tex = renderer_.createExternalVideoTexture();
-            workspace_.setPanelTexture(p, tex);
-            if (env && activityGlobal_ && onAttachSurfaceTexMethod_) {
-                env->CallVoidMethod(activityGlobal_, onAttachSurfaceTexMethod_, p, static_cast<jint>(tex));
-            }
-        }
-
-        constexpr float kInvSqrt2 = 0.7071067811865475f;
-        const dsw::Quat qGlFromEnu{-kInvSqrt2, 0.0f, 0.0f, kInvSqrt2};
-        // Match INMO Future real optical waveguide horizontal FoV (36.7 deg) with 1:1 square pixels
-        constexpr float kHalfFovH = 18.35f * 3.14159265358979323846f / 180.0f;
-
-        auto tStart = std::chrono::steady_clock::now();
-        auto tLastPoseLog = tStart;
-        bool initialRecenterDone = false;
-
-        while (running_.load()) {
-            if (env && activityGlobal_ && onUpdateVideoTexMethod_) {
-                env->CallVoidMethod(activityGlobal_, onUpdateVideoTexMethod_);
-            }
-
-            EGLint curW = 0, curH = 0;
-            eglQuerySurface(eglDisplay_, eglSurface_, EGL_WIDTH, &curW);
-            eglQuerySurface(eglDisplay_, eglSurface_, EGL_HEIGHT, &curH);
-            if (curW > 0 && curH > 0) {
-                winW = curW;
-                winH = curH;
-            }
-
-            bool qtiReady = qtiValid_.load();
-            dsw::Quat headRot{0.0f, 0.0f, 0.0f, 1.0f};
-            if (qtiReady) {
-                dsw::Quat qtiQ;
-                {
-                    std::lock_guard<std::mutex> qlk(qtiQuatMu_);
-                    qtiQ = qtiQuat_;
-                }
-                headRot = dsw::quatMultiply(qGlFromEnu, qtiQ);
-            }
-
-            dsw::Vec3 headPos{0.0f, 0.0f, 0.0f};
-            dsw::Vec3 fwd = dsw::normalize(dsw::rotateByQuat(headRot, {0.0f, 0.0f, -1.0f}));
-            float yaw = std::atan2(-fwd.x, -fwd.z);
-            float pitch = std::asin(std::clamp(fwd.y, -1.0f, 1.0f));
-
-            auto nowClock = std::chrono::steady_clock::now();
-            bool wantRecenter = false;
-            if (!initialRecenterDone && (qtiReady || std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tStart).count() > 250)) {
-                initialRecenterDone = true;
-                recenterRequested_.store(false);
-                wantRecenter = true;
-            } else if (recenterRequested_.exchange(false)) {
-                wantRecenter = true;
-            }
-
-            if (wantRecenter) {
-                workspace_.resetDefaultLayout(headPos, yaw);
-                LOGI("Recentered Full-HD 1080p workspace at yaw=%.1f deg (qtiReady=%d res=%dx%d)",
-                     yaw * 57.2958f, qtiReady ? 1 : 0, winW, winH);
-            }
-
-            int hitPanel = workspace_.updateGazeHover(headPos, fwd);
-            {
-                std::lock_guard<std::mutex> hlk(headMu_);
-                headSnapshot_ = {headPos, yaw, pitch, hitPanel, false};
-            }
-
-            updateStillnessWakeLock(env, qtiReady, wantRecenter, nowClock);
-
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - tLastPoseLog).count() >= 1500) {
-                tLastPoseLog = nowClock;
-                LOGI("FHD_1080P POSE: res=%dx%d qti=%d yaw=%.1f pitch=%.1f hover=%d",
-                     winW, winH, qtiReady ? 1 : 0, yaw * 57.2958f, pitch * 57.2958f, hitPanel);
-            }
-
-            float aspect = static_cast<float>(winW) / static_cast<float>(std::max(1, winH));
-            float halfFovV = std::atan(std::tan(kHalfFovH) / aspect);
-            dsw::Mat4 viewMat = dsw::mat4InverseRigid(headPos, headRot);
-            dsw::Mat4 projMat = dsw::mat4ProjectionFromFov(-kHalfFovH, +kHalfFovH, +halfFovV, -halfFovV, 0.05f, 50.0f);
-
-            auto panels = workspace_.snapshot();
-            float timeSec = std::chrono::duration<float>(nowClock - tStart).count();
-
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glViewport(0, 0, winW, winH);
-            renderer_.renderEye(viewMat, projMat, panels, timeSec);
-            eglSwapBuffers(eglDisplay_, eglSurface_);
-        }
-
-        renderer_.shutdown();
-        shutdownEGL();
-        vm_->DetachCurrentThread();
-        LOGI("Native Full-HD 1080p loop exited cleanly.");
-    }
-
     void shutdownEGL() {
         if (eglDisplay_ != EGL_NO_DISPLAY) {
             eglMakeCurrent(eglDisplay_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -489,11 +255,15 @@ private:
         xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
 
         bool hasInmoTracking = false;
+        bool hasInmoDisplayControl = false;
         LOGI("OpenXR runtime offers %u extensions:", extCount);
         for (const auto& e : exts) {
             LOGI("  ext: %s (v%u)", e.extensionName, e.extensionVersion);
             if (std::strcmp(e.extensionName, "XR_INMO_tracking_control") == 0) {
                 hasInmoTracking = true;
+            }
+            if (std::strcmp(e.extensionName, "XR_INMO_display_control") == 0) {
+                hasInmoDisplayControl = true;
             }
         }
 
@@ -503,6 +273,9 @@ private:
         };
         if (hasInmoTracking) {
             enabledExts.push_back("XR_INMO_tracking_control");
+        }
+        if (hasInmoDisplayControl) {
+            enabledExts.push_back("XR_INMO_display_control");
         }
 
         // 3. Create OpenXR Instance
@@ -550,6 +323,14 @@ private:
                 instance_, "xrGetTrackingModeINMO",
                 reinterpret_cast<PFN_xrVoidFunction*>(&pfnGetTrackingMode_)
             );
+        }
+        pfnSetBinocularDisplayMode_ = nullptr;
+        if (hasInmoDisplayControl) {
+            xrGetInstanceProcAddr(
+                instance_, "xrSetBinocularDisplayModeINMO",
+                reinterpret_cast<PFN_xrVoidFunction*>(&pfnSetBinocularDisplayMode_)
+            );
+            LOGI("xrSetBinocularDisplayModeINMO lookup: %s", pfnSetBinocularDisplayMode_ ? "OK" : "MISSING");
         }
 
         // 5. Get HMD System
@@ -786,6 +567,9 @@ private:
                         recenterRequested_.store(true);
                     }
                 } else if (sessionState_ == XR_SESSION_STATE_FOCUSED) {
+                    // Re-apply FPGA binocular mode whenever focus is acquired (Surface rebuild resets FPGA to stereo!)
+                    appliedDisplayMode_ = -1;
+                    displayModeRetryCount_ = 0;
                     if (!focusedNotified_) {
                         focusedNotified_ = true;
                         if (pfnGetTrackingMode_) {
@@ -798,6 +582,7 @@ private:
                         }
                     }
                 } else if (sessionState_ == XR_SESSION_STATE_STOPPING) {
+                    appliedDisplayMode_ = -1;
                     xrEndSession(session_);
                     sessionRunning_ = false;
                 } else if (sessionState_ == XR_SESSION_STATE_EXITING ||
@@ -992,16 +777,74 @@ private:
                 if (XR_SUCCEEDED(locRes) && (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
                     if (!fovLogged_ && viewCountOut > 0) {
                         fovLogged_ = true;
-                        const auto& f = views_[0].fov;
-                        LOGI("Eye0 FOV deg: L=%.1f R=%.1f U=%.1f D=%.1f (H=%.1f V=%.1f)",
-                             f.angleLeft * 57.2958f, f.angleRight * 57.2958f,
-                             f.angleUp * 57.2958f, f.angleDown * 57.2958f,
-                             (f.angleRight - f.angleLeft) * 57.2958f,
-                             (f.angleUp - f.angleDown) * 57.2958f);
+                        for (uint32_t ei = 0; ei < viewCountOut; ++ei) {
+                            const auto& f = views_[ei].fov;
+                            const auto& p = views_[ei].pose;
+                            LOGI("Eye%u FOV deg: L=%.3f R=%.3f U=%.3f D=%.3f (H=%.3f V=%.3f) | pose pos=(%.4f,%.4f,%.4f) q=(%.5f,%.5f,%.5f,%.5f)",
+                                 ei,
+                                 f.angleLeft * 57.2958f, f.angleRight * 57.2958f,
+                                 f.angleUp * 57.2958f, f.angleDown * 57.2958f,
+                                 (f.angleRight - f.angleLeft) * 57.2958f,
+                                 (f.angleUp - f.angleDown) * 57.2958f,
+                                 p.position.x, p.position.y, p.position.z,
+                                 p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w);
+                        }
                     }
                     auto panels = workspace_.snapshot();
                     float timeSec = std::chrono::duration<float>(std::chrono::steady_clock::now() - tStart).count();
                     projViews.resize(viewCountOut, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
+
+                    // Apply INMO FPGA display mode via official `XR_INMO_display_control`:
+                    //   renderMode_ == 0 -> xrSetBinocularDisplayModeINMO(XR_FALSE): 2D Binocular-Same Full 1920x1080!
+                    //                       We render a seamless split-tile 1920x1080 Full-HD view across the two 960x1080
+                    //                       swapchains while keeping 100% REAL hardware OpenXR SixDof VIO tracking!
+                    //   renderMode_ == 1 -> xrSetBinocularDisplayModeINMO(XR_TRUE): 3D Half-SBS Stereoscopic (960x1080 per eye)
+                    int desiredMode = renderMode_.load();
+                    if (sessionState_ == XR_SESSION_STATE_FOCUSED && pfnSetBinocularDisplayMode_ && appliedDisplayMode_ != desiredMode) {
+                        auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - tLastDisplayModeTry_).count();
+                        if (displayModeRetryCount_ == 0 || nowMs >= 120) {
+                            tLastDisplayModeTry_ = std::chrono::steady_clock::now();
+                            XrBool32 wantBinocular = (desiredMode == 1) ? XR_TRUE : XR_FALSE;
+                            XrResult dRes = pfnSetBinocularDisplayMode_(session_, wantBinocular);
+                            displayModeRetryCount_++;
+                            if (XR_SUCCEEDED(dRes)) {
+                                appliedDisplayMode_ = desiredMode;
+                                displayModeRetryCount_ = 0;
+                                LOGI("xrSetBinocularDisplayModeINMO(binocular=%d) -> SUCCESS (mode=%s)",
+                                     (int)wantBinocular,
+                                     desiredMode == 0 ? "True 6DoF Full-HD 1920x1080" : "True 6DoF Stereo 3D 960x1080");
+                            } else if (displayModeRetryCount_ <= 5 || (displayModeRetryCount_ % 20 == 0)) {
+                                LOGW("xrSetBinocularDisplayModeINMO(binocular=%d) -> %d (attempt %d)",
+                                     (int)wantBinocular, (int)dRes, displayModeRetryCount_);
+                            }
+                        }
+                    }
+
+                    // Use Split-Tile Full-HD 1920x1080 when FPGA is confirmed in 2D Binocular-Same mode (binocular=0)
+                    const bool splitFullHD = (desiredMode == 0 && appliedDisplayMode_ == 0 && viewCountOut >= 2);
+                    dsw::Vec3 centerPos{views_[0].pose.position.x, views_[0].pose.position.y, views_[0].pose.position.z};
+                    if (viewCountOut >= 2) {
+                        centerPos = {
+                            0.5f * (views_[0].pose.position.x + views_[1].pose.position.x),
+                            0.5f * (views_[0].pose.position.y + views_[1].pose.position.y),
+                            0.5f * (views_[0].pose.position.z + views_[1].pose.position.z)
+                        };
+                    }
+                    dsw::Quat centerRotRaw{views_[0].pose.orientation.x, views_[0].pose.orientation.y,
+                                           views_[0].pose.orientation.z, views_[0].pose.orientation.w};
+                    dsw::Quat centerRot = dsw::quatMultiply(dsw::quatFromAxisY(-yawDriftRad_), centerRotRaw);
+                    dsw::Mat4 centerViewMat = dsw::mat4InverseRigid(centerPos, centerRot);
+                    // InmoXRRuntime returns a 1.20x tangent-space overscanned FOV from xrLocateViews
+                    // (`atan(tan(targetFov) * 1.20)`) for stereo ATW margin, while its compositor blits
+                    // using the physical waveguide target FOV (`uTargetFovTan`).
+                    // In Split-Tile Full-HD mode (binocular=0), reporting the exact physical target FOV
+                    // (`atan(tan(v.fov) / 1.20)`) makes `uSourceFovTan == uTargetFovTan`, achieving true
+                    // 1.000:1.000 pixel-perfect 1920x1080 mapping with 0px seam gap and zero 1.2x blur!
+                    constexpr float kInmoOverscanInv = 1.0f / 1.20f;
+                    // Physical horizontal half-FOV matching real waveguide optics (~31.0 deg total H, 1:1 square pixels)
+                    constexpr float kSplitHalfH = 15.50f * 3.14159265358979323846f / 180.0f;
+                    const float kSplitHalfV = std::atan(std::tan(kSplitHalfH) * (1080.0f / 1920.0f));
 
                     for (uint32_t i = 0; i < viewCountOut && i < swapchains_.size(); ++i) {
                         auto& sc = swapchains_[i];
@@ -1017,16 +860,28 @@ private:
                         glViewport(0, 0, sc.width, sc.height);
 
                         const auto& v = views_[i];
-                        dsw::Vec3 eyePos{v.pose.position.x, v.pose.position.y, v.pose.position.z};
-                        dsw::Quat eyeRot{v.pose.orientation.x, v.pose.orientation.y,
-                                         v.pose.orientation.z, v.pose.orientation.w};
-                        dsw::Quat stableEyeRot = dsw::quatMultiply(dsw::quatFromAxisY(-yawDriftRad_), eyeRot);
-                        dsw::Mat4 viewMat = dsw::mat4InverseRigid(eyePos, stableEyeRot);
-                        dsw::Mat4 projMat = dsw::mat4ProjectionFromFov(
-                            v.fov.angleLeft, v.fov.angleRight,
-                            v.fov.angleUp, v.fov.angleDown,
-                            0.05f, 50.0f
-                        );
+                        dsw::Mat4 viewMat;
+                        dsw::Mat4 projMat;
+                        if (splitFullHD) {
+                            // Seamless 2 x (960x1080) = 1920x1080 Full-HD view with TRUE 6DoF VIO position!
+                            viewMat = centerViewMat;
+                            if (i == 0) {
+                                projMat = dsw::mat4ProjectionFromFov(-kSplitHalfH, 0.0f, +kSplitHalfV, -kSplitHalfV, 0.05f, 50.0f);
+                            } else {
+                                projMat = dsw::mat4ProjectionFromFov(0.0f, +kSplitHalfH, +kSplitHalfV, -kSplitHalfV, 0.05f, 50.0f);
+                            }
+                        } else {
+                            dsw::Vec3 eyePos{v.pose.position.x, v.pose.position.y, v.pose.position.z};
+                            dsw::Quat eyeRot{v.pose.orientation.x, v.pose.orientation.y,
+                                             v.pose.orientation.z, v.pose.orientation.w};
+                            dsw::Quat stableEyeRot = dsw::quatMultiply(dsw::quatFromAxisY(-yawDriftRad_), eyeRot);
+                            viewMat = dsw::mat4InverseRigid(eyePos, stableEyeRot);
+                            projMat = dsw::mat4ProjectionFromFov(
+                                v.fov.angleLeft, v.fov.angleRight,
+                                v.fov.angleUp, v.fov.angleDown,
+                                0.05f, 50.0f
+                            );
+                        }
 
                         renderer_.renderEye(viewMat, projMat, panels, timeSec);
                         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1034,8 +889,22 @@ private:
                         XrSwapchainImageReleaseInfo relInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                         xrReleaseSwapchainImage(sc.handle, &relInfo);
 
-                        projViews[i].pose = v.pose;
-                        projViews[i].fov = v.fov;
+                        if (splitFullHD) {
+                            // Both Split-Tile halves are rendered from the shared 6DoF center pose
+                            // and mapped 1:1 to physical display pixels by matching InmoXR's targetFov
+                            // (inverting InmoXR_xrLocateViews's 1.20x tangent-space overscan).
+                            projViews[i].pose.position = {centerPos.x, centerPos.y, centerPos.z};
+                            projViews[i].pose.orientation = views_[0].pose.orientation;
+                            projViews[i].fov = {
+                                std::atan(std::tan(v.fov.angleLeft)  * kInmoOverscanInv),
+                                std::atan(std::tan(v.fov.angleRight) * kInmoOverscanInv),
+                                std::atan(std::tan(v.fov.angleUp)    * kInmoOverscanInv),
+                                std::atan(std::tan(v.fov.angleDown)  * kInmoOverscanInv)
+                            };
+                        } else {
+                            projViews[i].pose = v.pose;
+                            projViews[i].fov = v.fov;
+                        }
                         projViews[i].subImage.swapchain = sc.handle;
                         projViews[i].subImage.imageRect.offset = {0, 0};
                         projViews[i].subImage.imageRect.extent = {sc.width, sc.height};
@@ -1246,7 +1115,7 @@ private:
                 resp[1] = static_cast<uint8_t>((dsw::kSpatialMagic >> 8) & 0xFF);
                 resp[2] = dsw::MSG_PONG;
                 resp[3] = static_cast<uint8_t>(head.hoveredPanel >= 0 ? head.hoveredPanel : 0xFF);
-                uint32_t pongFlags = (static_cast<uint32_t>(renderMode_) & 0x1u)
+                uint32_t pongFlags = (static_cast<uint32_t>(renderMode_.load()) & 0x1u)
                     | ((workspace_.layoutMode() == dsw::WorkspaceLayoutMode::FlatWall ? 1u : 0u) << 1);
                 uint32_t respLen = 24;
                 std::memcpy(&resp[4], &pongFlags, 4);
@@ -1303,8 +1172,9 @@ private:
             }
             case dsw::MSG_SET_RENDER_MODE: {
                 int reqMode = (flags & 0x1u) ? 1 : 0;
-                LOGI("SET_RENDER_MODE requested=%d current=%d", reqMode, renderMode_);
-                if (reqMode != renderMode_ && env && activityGlobal_ && onRequestRenderModeMethod_) {
+                int prevMode = renderMode_.exchange(reqMode);
+                LOGI("SET_RENDER_MODE live switch %d -> %d (zero-disconnect FPGA mode change!)", prevMode, reqMode);
+                if (reqMode != prevMode && env && activityGlobal_ && onRequestRenderModeMethod_) {
                     env->CallVoidMethod(activityGlobal_, onRequestRenderModeMethod_, static_cast<jint>(reqMode));
                 }
                 break;
@@ -1362,6 +1232,30 @@ private:
                     env->DeleteLocalRef(arr);
                 }
                 break;
+            case dsw::MSG_AUDIO_CONFIG:
+                if (payload.size() >= 8 && env && activityGlobal_ && onAudioConfigMethod_) {
+                    uint32_t sampleRate = 48000;
+                    uint16_t channels = 2;
+                    uint16_t bits = 16;
+                    std::memcpy(&sampleRate, &payload[0], 4);
+                    std::memcpy(&channels, &payload[4], 2);
+                    std::memcpy(&bits, &payload[6], 2);
+                    LOGI("AUDIO_CONFIG: %u Hz, %u ch, %u-bit PCM", sampleRate, channels, bits);
+                    env->CallVoidMethod(
+                        activityGlobal_, onAudioConfigMethod_,
+                        static_cast<jint>(sampleRate), static_cast<jint>(channels), static_cast<jint>(bits)
+                    );
+                }
+                break;
+            case dsw::MSG_AUDIO_DATA:
+                if (!payload.empty() && env && activityGlobal_ && onAudioDataMethod_) {
+                    jbyteArray arr = env->NewByteArray(static_cast<jsize>(payload.size()));
+                    env->SetByteArrayRegion(arr, 0, static_cast<jsize>(payload.size()),
+                                            reinterpret_cast<const jbyte*>(payload.data()));
+                    env->CallVoidMethod(activityGlobal_, onAudioDataMethod_, arr);
+                    env->DeleteLocalRef(arr);
+                }
+                break;
             default:
                 break;
         }
@@ -1398,12 +1292,16 @@ private:
     jmethodID onUpdateVideoTexMethod_ = nullptr;
     jmethodID onVideoConfigMethod_ = nullptr;
     jmethodID onVideoFrameMethod_ = nullptr;
+    jmethodID onAudioConfigMethod_ = nullptr;
+    jmethodID onAudioDataMethod_ = nullptr;
     jmethodID onFocusedOnceMethod_ = nullptr;
     jmethodID onKeepScreenOnMethod_ = nullptr;
     jmethodID onRequestRenderModeMethod_ = nullptr;
 
-    ANativeWindow* nativeWindow_ = nullptr;
-    int renderMode_ = 0;
+    std::atomic<int> renderMode_{0};
+    int appliedDisplayMode_ = -1;
+    int displayModeRetryCount_ = 0;
+    std::chrono::steady_clock::time_point tLastDisplayModeTry_{};
 
     EGLDisplay eglDisplay_ = EGL_NO_DISPLAY;
     EGLConfig  eglConfig_  = nullptr;
@@ -1422,6 +1320,7 @@ private:
     bool focusedNotified_ = false;
     bool fovLogged_ = false;
     PFN_xrGetTrackingModeINMO pfnGetTrackingMode_ = nullptr;
+    PFN_xrSetBinocularDisplayModeINMO pfnSetBinocularDisplayMode_ = nullptr;
 
     std::vector<XrViewConfigurationView> configViews_;
     std::vector<XrView> views_;

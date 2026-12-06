@@ -30,9 +30,11 @@ enum SpatialMsgType : uint8_t {
     MSG_PANEL_POINTER    = 0x13, // payload: float u, float v
     MSG_PANEL_ROTATE     = 0x14, // flags: bit0=resetToAligned; payload: float dYawRad, float dPitchRad, float dRollRad
     MSG_WORKSPACE_LAYOUT = 0x15, // flags: 0=CurvedArcAlign, 1=FlatWallAlign, 2=AlignCurrentLayout
-    MSG_SET_RENDER_MODE  = 0x16, // flags: 0=Native Full-HD 1920x1080 Spatial, 1=OpenXR 6DoF Stereo (960x1080)
+    MSG_SET_RENDER_MODE  = 0x16, // flags: 0=Full-HD 6DoF 1920x1080 (binocular=false split-tile), 1=Stereo 3D 6DoF (960x1080)
     MSG_VIDEO_CONFIG     = 0x20, // flags: codec (0=H264, 1=HEVC); payload: uint16 width, uint16 height + csd bytes
     MSG_VIDEO_FRAME      = 0x21, // flags: bit0=keyframe; payload: raw Annex-B H.264/HEVC access unit
+    MSG_AUDIO_CONFIG     = 0x22, // payload: uint32 sampleRate, uint16 channels, uint16 bitsPerSample (PCM S16LE)
+    MSG_AUDIO_DATA       = 0x23, // payload: interleaved 16-bit little-endian PCM stereo audio chunk
 };
 
 } // namespace dsw

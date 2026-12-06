@@ -752,7 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Display clarity: Render mode + Retina virtual display presets
         let renderMenu = NSMenu()
         let fullHdItem = NSMenuItem(
-            title: "真 1080p 超清空间模式（1920×1080 满像素 · 零漂移推荐）",
+            title: "真 1080p 6DoF 超清模式（1920×1080 满像素 + 走动 6DoF · 推荐）",
             action: #selector(onSelectRenderModeFullHD),
             keyEquivalent: ""
         )
@@ -761,7 +761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderMenu.addItem(fullHdItem)
 
         let stereoItem = NSMenuItem(
-            title: "OpenXR 6DoF 立体模式（支持走动视差 · 硬件半宽 960×1080）",
+            title: "6DoF 双目立体 3D 模式（真 3D 景深 · 硬件半宽 960×1080）",
             action: #selector(onSelectRenderModeOpenXR6DoF),
             keyEquivalent: ""
         )
@@ -782,12 +782,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             renderMenu.addItem(pItem)
         }
         let renderParent = NSMenuItem(
-            title: "✨ 清晰度与渲染模式（\(spatialController.renderMode == .fullHD1080p ? "真 1080p" : "6DoF 960p") · \(spatialController.virtualDisplayPreset.shortBadge)）",
+            title: "✨ 清晰度与渲染模式（\(spatialController.renderMode == .fullHD1080p ? "真 1080p 6DoF" : "6DoF 3D 960p") · \(spatialController.virtualDisplayPreset.shortBadge)）",
             action: nil,
             keyEquivalent: ""
         )
         renderParent.submenu = renderMenu
         spatialHubMenu.addItem(renderParent)
+
+        // Mac -> Glasses stereo system audio streaming controls
+        let audioStreamItem = NSMenuItem(
+            title: "🔊 Mac 系统音频同步到眼镜（48kHz 立体声）",
+            action: #selector(onToggleSpatialAudio),
+            keyEquivalent: ""
+        )
+        audioStreamItem.target = self
+        audioStreamItem.state = spatialController.audioStreamingEnabled ? .on : .off
+        spatialHubMenu.addItem(audioStreamItem)
+
+        let muteMacItem = NSMenuItem(
+            title: "🔇 串流音频时静音 Mac 本机扬声器",
+            action: #selector(onToggleMuteMacSpeakers),
+            keyEquivalent: ""
+        )
+        muteMacItem.target = self
+        muteMacItem.state = spatialController.muteMacOnAudioStream ? .on : .off
+        muteMacItem.isEnabled = spatialController.audioStreamingEnabled
+        spatialHubMenu.addItem(muteMacItem)
 
         spatialHubMenu.addItem(NSMenuItem.separator())
 
@@ -981,6 +1001,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onSpatialAlignFlatWall()  { spatialController.alignWorkspace(.flatWall) }
     @objc private func onSelectRenderModeFullHD()     { spatialController.setRenderMode(.fullHD1080p) }
     @objc private func onSelectRenderModeOpenXR6DoF() { spatialController.setRenderMode(.openXR6DoF3D) }
+    @objc private func onToggleSpatialAudio()         { spatialController.toggleAudioStreaming() }
+    @objc private func onToggleMuteMacSpeakers()      { spatialController.toggleMuteMacOnAudioStream() }
 
     @objc private func onSelectVirtualDisplayPreset(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,

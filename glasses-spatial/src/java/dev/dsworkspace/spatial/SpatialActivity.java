@@ -16,6 +16,9 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.Image;
 import android.media.ImageReader;
 import android.media.MediaCodec;
@@ -35,6 +38,8 @@ import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -52,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class SpatialActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG_XR = "DSW_XR";
     private static final String TAG_DEC = "DSW_DEC";
+    private static final String TAG_AUD = "DSW_AUD";
     private static final String TAG_CAM = "DSW_CAM";
     private static final int MAX_PANELS = 4;
     private static final String PREFS_NAME = "dsw_spatial_prefs";
@@ -72,6 +78,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
 
     private final PanelDecoderSlot[] decoderSlots = new PanelDecoderSlot[MAX_PANELS];
+    private final AudioPlayerSlot audioPlayer = new AudioPlayerSlot();
     private final AtomicBoolean cameraProbeStarted = new AtomicBoolean(false);
     private HandlerThread cameraThread;
     private Handler cameraHandler;
@@ -170,27 +177,15 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i(TAG_XR, "SurfaceView destroyed");
-        if (renderMode == RENDER_MODE_FULL_HD) {
-            stopEngineCleanly();
-        }
         activeSurface = null;
     }
 
     private void startEngineIfReady() {
         if (!isResumed || engineStarted) return;
-        if (renderMode == RENDER_MODE_FULL_HD) {
-            if (activeSurface == null || !activeSurface.isValid()) {
-                Log.i(TAG_XR, "Full-HD 1080p waiting for SurfaceView creation...");
-                return;
-            }
-            engineStarted = true;
-            Log.i(TAG_XR, "Starting Native Full-HD 1920x1080 Spatial Engine");
-            nativeStart(getApplicationContext(), activeSurface, RENDER_MODE_FULL_HD);
-        } else {
-            engineStarted = true;
-            Log.i(TAG_XR, "Starting OpenXR SixDof Stereo Engine");
-            nativeStart(getApplicationContext(), null, RENDER_MODE_OPENXR_6DOF);
-        }
+        engineStarted = true;
+        Log.i(TAG_XR, "Starting Unified OpenXR SixDof Engine (mode=" + renderMode
+                + (renderMode == RENDER_MODE_FULL_HD ? ": True 6DoF Full-HD 1920x1080)" : ": True 6DoF Stereo 3D)"));
+        nativeStart(getApplicationContext(), null, renderMode);
     }
 
     private void stopEngineCleanly() {
@@ -198,6 +193,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
             nativeStop();
             engineStarted = false;
         }
+        audioPlayer.stopAndRelease();
         for (int i = 0; i < MAX_PANELS; i++) {
             if (decoderSlots[i] != null) {
                 decoderSlots[i].releaseAll();
@@ -268,16 +264,23 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
         decoderSlots[panelId].decodeFrame(data, isKeyFrame);
     }
 
-    /** Called from native engine when Mac requests switching between Full-HD 1080p (0) and OpenXR 6DoF Stereo (1). */
+    /** Called on TCP receiver thread when Mac hub sends MSG_AUDIO_CONFIG. */
+    public void onNativeAudioConfig(int sampleRate, int channels, int bitsPerSample) {
+        audioPlayer.configure(sampleRate, channels, bitsPerSample);
+    }
+
+    /** Called on TCP receiver thread when Mac hub sends MSG_AUDIO_DATA (PCM S16LE). */
+    public void onNativeAudioData(byte[] pcmData) {
+        audioPlayer.enqueuePcm(pcmData);
+    }
+
+    /** Called from native engine when Mac toggles True 6DoF Full-HD (0) vs Stereo 3D (1) live in-place. */
     public void onNativeRequestRenderMode(int newMode) {
         final int target = (newMode == RENDER_MODE_OPENXR_6DOF) ? RENDER_MODE_OPENXR_6DOF : RENDER_MODE_FULL_HD;
         runOnUiThread(() -> {
-            if (target == renderMode && engineStarted) return;
-            Log.i(TAG_XR, "Switching renderMode: " + renderMode + " -> " + target);
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(PREF_RENDER_MODE, target).apply();
-            stopEngineCleanly();
             renderMode = target;
-            startEngineIfReady();
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putInt(PREF_RENDER_MODE, target).apply();
+            Log.i(TAG_XR, "Saved live renderMode preference -> " + target);
         });
     }
 
@@ -301,6 +304,126 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
         cameraThread.start();
         cameraHandler = new Handler(cameraThread.getLooper());
         cameraHandler.postDelayed(this::runCameraConcurrencyProbe, 2500);
+    }
+
+    // -------------------------------------------------------------------------
+    // Low-Latency Stereo PCM AudioTrack Receiver (Mac System Audio -> Temple Speakers)
+    // -------------------------------------------------------------------------
+
+    private final class AudioPlayerSlot {
+        private final Object lock = new Object();
+        private final ArrayBlockingQueue<byte[]> queue = new ArrayBlockingQueue<>(10);
+        private volatile boolean running = false;
+        private AudioTrack track;
+        private Thread playThread;
+        private int curRate = 0;
+        private int curChannels = 0;
+        private long packetsPlayed = 0;
+
+        void configure(int sampleRate, int channels, int bitsPerSample) {
+            if (sampleRate < 8000 || sampleRate > 96000 || (channels != 1 && channels != 2) || bitsPerSample != 16) {
+                Log.w(TAG_AUD, "Ignoring unsupported audio format: " + sampleRate + "Hz " + channels + "ch " + bitsPerSample + "b");
+                return;
+            }
+            synchronized (lock) {
+                if (running && track != null && curRate == sampleRate && curChannels == channels) {
+                    queue.clear();
+                    return;
+                }
+                stopLocked();
+
+                int chMask = (channels == 1) ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+                int minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                int bytesPerSec = sampleRate * channels * 2;
+                int targetBuf = Math.max(minBuf, (bytesPerSec * 45) / 1000); // ~45ms ultra-low jitter buffer
+
+                try {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build();
+                    AudioFormat fmt = new AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(chMask)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build();
+                    AudioTrack at = new AudioTrack.Builder()
+                            .setAudioAttributes(attrs)
+                            .setAudioFormat(fmt)
+                            .setBufferSizeInBytes(targetBuf)
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                            .build();
+                    at.play();
+                    track = at;
+                    curRate = sampleRate;
+                    curChannels = channels;
+                    packetsPlayed = 0;
+                    queue.clear();
+                    running = true;
+
+                    playThread = new Thread(this::playbackLoop, "DSWAudioPlay");
+                    playThread.setPriority(Thread.MAX_PRIORITY);
+                    playThread.start();
+                    Log.i(TAG_AUD, "Low-latency AudioTrack started: " + sampleRate + "Hz " + channels + "ch buf=" + targetBuf + "B");
+                } catch (Throwable t) {
+                    Log.e(TAG_AUD, "AudioTrack init failed: " + t.getMessage());
+                    stopLocked();
+                }
+            }
+        }
+
+        void enqueuePcm(byte[] pcm) {
+            if (!running || pcm == null || pcm.length == 0) return;
+            // Drop oldest packet if queue is full so audio stays tightly synced with video
+            while (!queue.offer(pcm)) {
+                queue.poll();
+            }
+        }
+
+        private void playbackLoop() {
+            while (running) {
+                try {
+                    byte[] chunk = queue.poll(100, TimeUnit.MILLISECONDS);
+                    if (chunk == null) continue;
+                    AudioTrack at = track;
+                    if (at != null && running) {
+                        at.write(chunk, 0, chunk.length, AudioTrack.WRITE_BLOCKING);
+                        packetsPlayed++;
+                        if (packetsPlayed == 1 || (packetsPlayed % 400 == 0)) {
+                            Log.i(TAG_AUD, "Played audio packet #" + packetsPlayed + " (" + chunk.length + "B)");
+                        }
+                    }
+                } catch (InterruptedException ie) {
+                    break;
+                } catch (Throwable t) {
+                    Log.w(TAG_AUD, "AudioTrack write error: " + t.getMessage());
+                }
+            }
+        }
+
+        void stopAndRelease() {
+            synchronized (lock) {
+                stopLocked();
+            }
+        }
+
+        private void stopLocked() {
+            running = false;
+            queue.clear();
+            if (playThread != null) {
+                playThread.interrupt();
+                try { playThread.join(250); } catch (InterruptedException ignored) {}
+                playThread = null;
+            }
+            if (track != null) {
+                try { track.pause(); track.flush(); track.stop(); } catch (Throwable ignored) {}
+                try { track.release(); } catch (Throwable ignored) {}
+                track = null;
+            }
+            curRate = 0;
+            curChannels = 0;
+        }
     }
 
     // -------------------------------------------------------------------------

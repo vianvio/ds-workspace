@@ -86,6 +86,9 @@ final class SpatialWorkspaceController {
     private(set) var panelSources: [PanelSource] = [.standby, .standby, .standby, .standby]
     private var pipelines: [UInt8: SpatialCapturePipeline] = [:]
     private var virtualDisplays: [Int: DSWVirtualDisplayHandle] = [:]
+    private let audioCapture = SpatialAudioCapture()
+    private(set) var audioStreamingEnabled: Bool = true
+    private(set) var muteMacOnAudioStream: Bool = false
     private(set) var lastTelemetry: SpatialProtocol.PongTelemetry?
     private(set) var activePanelId: UInt8 = 0
     private(set) var virtualDisplayPreset: VirtualDisplayPreset = .hidpi1440
@@ -97,6 +100,16 @@ final class SpatialWorkspaceController {
     private var lastGazeHoveredPanel: Int32 = -1
 
     init() {
+        audioCapture.onAudioConfig = { [weak self] sr, ch, bits in
+            self?.client.sendAudioConfig(sampleRate: sr, channels: ch, bitsPerSample: bits)
+        }
+        audioCapture.onAudioData = { [weak self] pcm in
+            self?.client.sendAudioData(pcm)
+        }
+        audioCapture.onError = { [weak self] msg in
+            self?.onToast?(msg)
+        }
+
         client.onStateChanged = { [weak self] st in
             guard let self else { return }
             self.onStateChanged?(st)
@@ -104,8 +117,12 @@ final class SpatialWorkspaceController {
                 // Force fresh IDR keyframes & resend panel state for all active streams
                 self.resyncActiveStreams()
                 self.startPointerSync()
+                if self.audioStreamingEnabled {
+                    self.audioCapture.start(muteMacSpeakers: self.muteMacOnAudioStream)
+                }
             } else if case .disconnected = st {
                 self.stopPointerSync()
+                self.audioCapture.stop()
             }
         }
         client.onTelemetry = { [weak self] pong in
@@ -127,6 +144,7 @@ final class SpatialWorkspaceController {
 
     func shutdown() {
         stopPointerSync()
+        audioCapture.stop()
         for (_, p) in pipelines { p.stop() }
         pipelines.removeAll()
         for (_, vd) in virtualDisplays { vd.invalidate() }
@@ -440,8 +458,31 @@ final class SpatialWorkspaceController {
         renderMode = mode
         client.sendRenderMode(mode)
         onToast?(mode == .fullHD1080p
-            ? "已切换：真 1080p 超清空间模式（1920×1080 满像素）"
-            : "已切换：OpenXR 6DoF 立体模式（支持走动视差 · 960×1080 半宽）")
+            ? "已切换：真 1080p 6DoF 超清模式（1920×1080 满像素 + 走动 6DoF）"
+            : "已切换：6DoF 双目立体 3D 模式（真 3D 景深 · 硬件半宽 960×1080）")
+        onPanelsUpdated?()
+    }
+
+    func toggleAudioStreaming() {
+        audioStreamingEnabled.toggle()
+        if audioStreamingEnabled {
+            if client.isConnected {
+                audioCapture.start(muteMacSpeakers: muteMacOnAudioStream)
+            }
+            onToast?("已开启：Mac 系统音频同步到眼镜（48kHz 立体声）")
+        } else {
+            audioCapture.stop()
+            onToast?("已关闭：眼镜音频串流")
+        }
+        onPanelsUpdated?()
+    }
+
+    func toggleMuteMacOnAudioStream() {
+        muteMacOnAudioStream.toggle()
+        audioCapture.setMuteMacSpeakers(muteMacOnAudioStream)
+        onToast?(muteMacOnAudioStream
+            ? "已开启：串流到眼镜时自动静音 Mac 扬声器"
+            : "已关闭：Mac 扬声器恢复同步发声")
         onPanelsUpdated?()
     }
 
@@ -564,6 +605,7 @@ final class SpatialWorkspaceController {
     }
 
     private func resyncActiveStreams() {
+        audioCapture.resendConfigIfRunning()
         for (pid, pipe) in pipelines {
             let aspect = Float(pipe.captureWidth) / Float(max(1, pipe.captureHeight))
             client.sendPanelState(panelId: pid, visible: true, selected: pid == activePanelId, clearVideo: false, aspect: aspect)
