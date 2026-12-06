@@ -100,6 +100,7 @@ public:
             onFocusedOnceMethod_       = env->GetMethodID(activityClassGlobal_, "onNativeSixDofFocused", "()V");
             onKeepScreenOnMethod_      = env->GetMethodID(activityClassGlobal_, "onNativeKeepScreenOnChanged", "(Z)V");
             onRequestRenderModeMethod_ = env->GetMethodID(activityClassGlobal_, "onNativeRequestRenderMode", "(I)V");
+            onSetHandTrackingMethod_   = env->GetMethodID(activityClassGlobal_, "onNativeSetHandTracking", "(ZII)V");
         }
 
         sessionState_ = XR_SESSION_STATE_UNKNOWN;
@@ -150,6 +151,36 @@ public:
 
     void notifyVideoFrameReady(int panelId, float aspectRatio) {
         workspace_.setPanelStreamState(panelId, true, aspectRatio);
+    }
+
+    void sendHandCameraFrame(int width, int height, int rotationDeg, const uint8_t* jpegData, size_t jpegLen) {
+        if (!running_.load() || !jpegData || jpegLen == 0 || jpegLen > 512 * 1024) return;
+        // Non-blocking lock: drop stale camera frame if socket is busy so Camera2 never stalls
+        std::unique_lock<std::mutex> lk(sendMu_, std::try_to_lock);
+        if (!lk.owns_lock() || activeClientFD_ < 0) return;
+
+        uint32_t seq = ++camSeq_;
+        uint32_t payLen = static_cast<uint32_t>(8 + jpegLen);
+        uint8_t hdr[dsw::kSpatialHeaderSize + 8] = {0};
+        hdr[0] = static_cast<uint8_t>(dsw::kSpatialMagic & 0xFF);
+        hdr[1] = static_cast<uint8_t>((dsw::kSpatialMagic >> 8) & 0xFF);
+        hdr[2] = dsw::MSG_HAND_CAMERA_FRAME;
+        hdr[3] = 0;
+        std::memcpy(&hdr[8], &payLen, 4);
+        std::memcpy(&hdr[12], &seq, 4);
+
+        uint16_t w16 = static_cast<uint16_t>(width);
+        uint16_t h16 = static_cast<uint16_t>(height);
+        uint16_t r16 = static_cast<uint16_t>(rotationDeg);
+        uint16_t f16 = 0;
+        std::memcpy(&hdr[16], &w16, 2);
+        std::memcpy(&hdr[18], &h16, 2);
+        std::memcpy(&hdr[20], &r16, 2);
+        std::memcpy(&hdr[22], &f16, 2);
+
+        if (sendAll(activeClientFD_, hdr, sizeof(hdr))) {
+            sendAll(activeClientFD_, jpegData, jpegLen);
+        }
     }
 
 private:
@@ -792,6 +823,16 @@ private:
                     }
                     auto panels = workspace_.snapshot();
                     float timeSec = std::chrono::duration<float>(std::chrono::steady_clock::now() - tStart).count();
+                    dsw::HandOverlayData handOv{};
+                    {
+                        std::lock_guard<std::mutex> olk(handOvMu_);
+                        auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - handOvUpdated_
+                        ).count();
+                        if (handOv_.count > 0 && ageMs <= 450) {
+                            handOv = handOv_;
+                        }
+                    }
                     projViews.resize(viewCountOut, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
 
                     // Apply INMO FPGA display mode via official `XR_INMO_display_control`:
@@ -884,6 +925,15 @@ private:
                         }
 
                         renderer_.renderEye(viewMat, projMat, panels, timeSec);
+                        if (handOv.count > 0) {
+                            if (splitFullHD) {
+                                float uMin = (i == 0) ? 0.0f : 0.5f;
+                                float uMax = (i == 0) ? 0.5f : 1.0f;
+                                renderer_.renderHandOverlay(handOv, uMin, uMax, 16.0f / 9.0f, timeSec);
+                            } else {
+                                renderer_.renderHandOverlay(handOv, 0.0f, 1.0f, 16.0f / 9.0f, timeSec);
+                            }
+                        }
                         glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
                         XrSwapchainImageReleaseInfo relInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1062,6 +1112,10 @@ private:
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             int tos = 0xB8;
             setsockopt(cfd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            {
+                std::lock_guard<std::mutex> slk(sendMu_);
+                activeClientFD_ = cfd;
+            }
             LOGI("Mac Spatial Display Hub connected!");
 
             uint8_t hdr[dsw::kSpatialHeaderSize];
@@ -1080,6 +1134,17 @@ private:
                 if (payLen > 0 && !recvExact(cfd, payload.data(), payLen)) break;
 
                 handleSpatialPacket(env, cfd, type, panelId, flags, seq, payload);
+            }
+            {
+                std::lock_guard<std::mutex> slk(sendMu_);
+                activeClientFD_ = -1;
+            }
+            {
+                std::lock_guard<std::mutex> olk(handOvMu_);
+                handOv_ = {};
+            }
+            if (env && activityGlobal_ && onSetHandTrackingMethod_) {
+                env->CallVoidMethod(activityGlobal_, onSetHandTrackingMethod_, JNI_FALSE, 0, 0);
             }
             close(cfd);
             LOGI("Mac Spatial Display Hub disconnected.");
@@ -1127,7 +1192,12 @@ private:
                 std::memcpy(&resp[28], &head.pos.z, 4);
                 std::memcpy(&resp[32], &head.yaw, 4);
                 std::memcpy(&resp[36], &head.pitch, 4);
-                sendAll(cfd, resp, sizeof(resp));
+                {
+                    std::lock_guard<std::mutex> slk(sendMu_);
+                    if (activeClientFD_ == cfd) {
+                        sendAll(cfd, resp, sizeof(resp));
+                    }
+                }
                 break;
             }
             case dsw::MSG_PANEL_RECENTER:
@@ -1140,8 +1210,10 @@ private:
                     std::memcpy(&dy, &payload[4], 4);
                     std::memcpy(&dz, &payload[8], 4);
                     std::memcpy(&scale, &payload[12], 4);
-                    LOGI("PANEL_TRANSFORM panel=%u dx=%.2f dy=%.2f dz=%.2f scale=%.2f",
-                         panelId, dx, dy, dz, scale);
+                    if ((++transformLogCount_ % 20 == 1) || std::fabs(dx) > 0.12f || std::fabs(dz) > 0.12f) {
+                        LOGI("PANEL_TRANSFORM panel=%u dx=%.2f dy=%.2f dz=%.2f scale=%.3f",
+                             panelId, dx, dy, dz, scale);
+                    }
                     if (dx != 0.0f || dy != 0.0f) workspace_.movePanel(panelId, dx, dy, head.pos, true);
                     if (dz != 0.0f) workspace_.adjustPanelDepth(panelId, dz, head.pos);
                     if (scale > 0.1f && std::fabs(scale - 1.0f) > 1e-4f) workspace_.scalePanel(panelId, scale);
@@ -1256,6 +1328,42 @@ private:
                     env->DeleteLocalRef(arr);
                 }
                 break;
+            case dsw::MSG_SET_HAND_TRACKING: {
+                bool enable = (flags & 0x1u) != 0;
+                int targetFps = (payload.size() >= 1 && payload[0] > 0) ? static_cast<int>(payload[0]) : 20;
+                int jpegQuality = (payload.size() >= 2 && payload[1] > 0) ? static_cast<int>(payload[1]) : 55;
+                LOGI("SET_HAND_TRACKING: enable=%d fps=%d quality=%d", enable ? 1 : 0, targetFps, jpegQuality);
+                if (!enable) {
+                    std::lock_guard<std::mutex> olk(handOvMu_);
+                    handOv_ = {};
+                }
+                if (env && activityGlobal_ && onSetHandTrackingMethod_) {
+                    env->CallVoidMethod(
+                        activityGlobal_, onSetHandTrackingMethod_,
+                        enable ? JNI_TRUE : JNI_FALSE,
+                        static_cast<jint>(targetFps),
+                        static_cast<jint>(jpegQuality)
+                    );
+                }
+                break;
+            }
+            case dsw::MSG_HAND_OVERLAY:
+                if (payload.size() >= 28) {
+                    dsw::HandOverlayData ov{};
+                    ov.count = static_cast<int>(payload[0]);
+                    ov.gesture = static_cast<int>(payload[1]);
+                    ov.progress = static_cast<float>(payload[3]) / 100.0f;
+                    std::memcpy(&ov.h0U, &payload[4], 4);
+                    std::memcpy(&ov.h0V, &payload[8], 4);
+                    std::memcpy(&ov.h0Pinch, &payload[12], 4);
+                    std::memcpy(&ov.h1U, &payload[16], 4);
+                    std::memcpy(&ov.h1V, &payload[20], 4);
+                    std::memcpy(&ov.h1Pinch, &payload[24], 4);
+                    std::lock_guard<std::mutex> olk(handOvMu_);
+                    handOv_ = ov;
+                    handOvUpdated_ = std::chrono::steady_clock::now();
+                }
+                break;
             default:
                 break;
         }
@@ -1297,6 +1405,16 @@ private:
     jmethodID onFocusedOnceMethod_ = nullptr;
     jmethodID onKeepScreenOnMethod_ = nullptr;
     jmethodID onRequestRenderModeMethod_ = nullptr;
+    jmethodID onSetHandTrackingMethod_ = nullptr;
+
+    std::mutex sendMu_;
+    int activeClientFD_ = -1;
+    uint32_t camSeq_ = 0;
+    uint32_t transformLogCount_ = 0;
+
+    std::mutex handOvMu_;
+    dsw::HandOverlayData handOv_{};
+    std::chrono::steady_clock::time_point handOvUpdated_{};
 
     std::atomic<int> renderMode_{0};
     int appliedDisplayMode_ = -1;
@@ -1360,4 +1478,23 @@ Java_dev_dsworkspace_spatial_SpatialActivity_nativeNotifyVideoReady(
     JNIEnv*, jobject, jint panelId, jfloat aspectRatio
 ) {
     g_engine.notifyVideoFrameReady(panelId, aspectRatio);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_dsworkspace_spatial_SpatialActivity_nativeSendHandCameraFrame(
+    JNIEnv* env, jobject, jint width, jint height, jint rotationDeg, jbyteArray jpegArr
+) {
+    if (!jpegArr) return;
+    jsize len = env->GetArrayLength(jpegArr);
+    if (len <= 0) return;
+    jbyte* ptr = env->GetByteArrayElements(jpegArr, nullptr);
+    if (!ptr) return;
+    g_engine.sendHandCameraFrame(
+        static_cast<int>(width),
+        static_cast<int>(height),
+        static_cast<int>(rotationDeg),
+        reinterpret_cast<const uint8_t*>(ptr),
+        static_cast<size_t>(len)
+    );
+    env->ReleaseByteArrayElements(jpegArr, ptr, JNI_ABORT);
 }

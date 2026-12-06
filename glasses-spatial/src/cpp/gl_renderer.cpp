@@ -195,6 +195,101 @@ void main() {
 }
 )";
 
+const char* kHandVS = R"(#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUV;
+uniform vec4 uSpan; // (uMin, uMax, fullAspect, 0)
+out vec2 vScreenUV;
+void main() {
+    gl_Position = vec4(aPos.xy * 2.0, 0.0, 1.0);
+    // Vision/OpenGL normalized Y: 0.0 = bottom of screen, 1.0 = top of screen
+    vScreenUV = vec2(mix(uSpan.x, uSpan.y, aPos.x + 0.5), aPos.y + 0.5);
+}
+)";
+
+const char* kHandFS = R"(#version 300 es
+precision highp float;
+in vec2 vScreenUV;
+uniform vec4 uMeta; // (count, gesture, progress, timeSec)
+uniform vec4 uSpan; // (uMin, uMax, fullAspect, 0)
+uniform vec4 uH0;   // (u, v, pinch, 0)
+uniform vec4 uH1;   // (u, v, pinch, 0)
+out vec4 fragColor;
+
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+vec3 drawHandRing(vec2 uv, vec3 h, float gesture, float progress, float aspect, float t) {
+    vec2 d = (uv - h.xy) * vec2(aspect, 1.0);
+    float dist = length(d);
+    float pinch = clamp(h.z, 0.0, 1.0);
+
+    // Smoothly contract ring as thumb & index approach each other
+    float radius = mix(0.036, 0.020, pinch);
+    float thick  = mix(0.0040, 0.0055, pinch);
+
+    // Color palette: cyan (hover) -> emerald (pinch drag) -> gold (two-hand scale)
+    vec3 colHover = vec3(0.18, 0.85, 1.00);
+    vec3 colPinch = vec3(0.15, 1.00, 0.58);
+    vec3 colScale = vec3(1.00, 0.80, 0.22);
+    vec3 baseCol = mix(colHover, colPinch, pinch);
+    if (gesture > 2.5 && gesture < 3.5) {
+        baseCol = colScale;
+    } else if (gesture > 3.5) {
+        baseCol = vec3(0.30, 0.95, 1.00);
+    }
+
+    float ring = smoothstep(thick, 0.0012, abs(dist - radius));
+    float halo = exp(-abs(dist - radius) * 58.0) * 0.35;
+    float core = smoothstep(mix(0.007, 0.011, pinch), 0.003, dist) * mix(0.65, 1.0, pinch);
+
+    vec3 outCol = baseCol * (ring * 0.95 + halo + core);
+
+    // Open-palm recenter charging progress arc (clockwise from 12 o'clock)
+    if (gesture > 3.5 && progress > 0.01) {
+        float arcR = 0.048;
+        float arcMask = smoothstep(0.0055, 0.0015, abs(dist - arcR));
+        float ang = atan(d.x, d.y); // 0 at top (+Y), clockwise positive
+        if (ang < 0.0) ang += 6.2831853;
+        float frac = ang / 6.2831853;
+        float filled = step(frac, progress);
+        outCol += vec3(0.45, 1.00, 0.85) * arcMask * filled * (0.9 + 0.1 * sin(t * 10.0));
+    }
+    return outCol;
+}
+
+void main() {
+    float count = uMeta.x;
+    if (count < 0.5) discard;
+    float gesture  = uMeta.y;
+    float progress = uMeta.z;
+    float timeSec  = uMeta.w;
+    float aspect   = uSpan.z;
+
+    vec3 col = drawHandRing(vScreenUV, uH0.xyz, gesture, progress, aspect, timeSec);
+    if (count > 1.5) {
+        col += drawHandRing(vScreenUV, uH1.xyz, gesture, 0.0, aspect, timeSec);
+        // Glowing zoom tension bar between both hands during Two-Hand Pinch Scale
+        if (gesture > 2.5 && gesture < 3.5) {
+            vec2 p = vScreenUV * vec2(aspect, 1.0);
+            vec2 a = uH0.xy * vec2(aspect, 1.0);
+            vec2 b = uH1.xy * vec2(aspect, 1.0);
+            float seg = sdSegment(p, a, b);
+            float line = smoothstep(0.0042, 0.0010, seg) * 0.72;
+            float glow = exp(-seg * 90.0) * 0.25;
+            col += vec3(1.00, 0.82, 0.28) * (line + glow);
+        }
+    }
+
+    if (max(col.r, max(col.g, col.b)) < 0.004) discard;
+    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+)";
+
 } // namespace
 
 GLuint GLRenderer::compileShader(GLenum type, const char* src) {
@@ -243,12 +338,16 @@ GLuint GLRenderer::linkProgram(const char* vsSrc, const char* fsSrc) {
 bool GLRenderer::init() {
     standbyProg_ = linkProgram(kPanelVS, kStandbyFS);
     videoProg_ = linkProgram(kPanelVS, kVideoFS);
+    handProg_ = linkProgram(kHandVS, kHandFS);
     if (!standbyProg_) {
         LOGE("Failed to build standby shader program");
         return false;
     }
     if (!videoProg_) {
         LOGI("Video OES shader unavailable; standby panels still active");
+    }
+    if (!handProg_) {
+        LOGI("Hand HUD shader unavailable; continuing without AR hand overlay");
     }
 
     uStandbyMVP_     = glGetUniformLocation(standbyProg_, "uMVP");
@@ -266,6 +365,13 @@ bool GLRenderer::init() {
         uVideoPointer_   = glGetUniformLocation(videoProg_, "uPointer");
         uVideoState_     = glGetUniformLocation(videoProg_, "uState");
         uVideoTexelSize_ = glGetUniformLocation(videoProg_, "uTexelSize");
+    }
+
+    if (handProg_) {
+        uHandMeta_ = glGetUniformLocation(handProg_, "uMeta");
+        uHandSpan_ = glGetUniformLocation(handProg_, "uSpan");
+        uHand0_    = glGetUniformLocation(handProg_, "uH0");
+        uHand1_    = glGetUniformLocation(handProg_, "uH1");
     }
 
     glGenVertexArrays(1, &vao_);
@@ -286,6 +392,7 @@ void GLRenderer::shutdown() {
     if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
     if (standbyProg_) { glDeleteProgram(standbyProg_); standbyProg_ = 0; }
     if (videoProg_) { glDeleteProgram(videoProg_); videoProg_ = 0; }
+    if (handProg_) { glDeleteProgram(handProg_); handProg_ = 0; }
 }
 
 GLuint GLRenderer::createExternalVideoTexture() {
@@ -351,6 +458,34 @@ void GLRenderer::renderEye(
 
     glBindVertexArray(0);
     glUseProgram(0);
+}
+
+void GLRenderer::renderHandOverlay(
+    const HandOverlayData& ov,
+    float uMin,
+    float uMax,
+    float fullAspect,
+    float timeSec
+) {
+    if (ov.count <= 0 || handProg_ == 0 || vao_ == 0) return;
+
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE); // Pure additive optical blending for waveguide clarity
+
+    glUseProgram(handProg_);
+    glUniform4f(uHandMeta_, static_cast<float>(ov.count), static_cast<float>(ov.gesture), ov.progress, timeSec);
+    glUniform4f(uHandSpan_, uMin, uMax, fullAspect, 0.0f);
+    glUniform4f(uHand0_, ov.h0U, ov.h0V, ov.h0Pinch, 0.0f);
+    glUniform4f(uHand1_, ov.h1U, ov.h1V, ov.h1Pinch, 0.0f);
+
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glUseProgram(0);
+
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
 }
 
 } // namespace dsw

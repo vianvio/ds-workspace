@@ -20,6 +20,63 @@ public enum SpatialProtocol {
         case videoFrame      = 0x21
         case audioConfig     = 0x22
         case audioData       = 0x23
+        case setHandTracking = 0x30
+        case handCameraFrame = 0x31
+        case handOverlay     = 0x32
+    }
+
+    public struct HandCameraFrame: Equatable {
+        public let seq: UInt32
+        public let width: UInt16
+        public let height: UInt16
+        public let rotationDeg: UInt16
+        public let flags: UInt16
+        public let jpegData: Data
+    }
+
+    public enum HandOverlayGesture: UInt8, Equatable {
+        case none            = 0
+        case hover           = 1
+        case pinchDrag       = 2
+        case twoHandScale    = 3
+        case openPalmRecenter = 4
+    }
+
+    public struct HandOverlayState: Equatable {
+        public var count: UInt8 = 0
+        public var gesture: HandOverlayGesture = .none
+        public var targetPanel: UInt8 = 0xFF
+        public var progressPct: UInt8 = 0
+        public var hand0U: Float = 0.5
+        public var hand0V: Float = 0.5
+        public var hand0Pinch: Float = 0.0
+        public var hand1U: Float = 0.5
+        public var hand1V: Float = 0.5
+        public var hand1Pinch: Float = 0.0
+
+        public init(
+            count: UInt8 = 0,
+            gesture: HandOverlayGesture = .none,
+            targetPanel: UInt8 = 0xFF,
+            progressPct: UInt8 = 0,
+            hand0U: Float = 0.5,
+            hand0V: Float = 0.5,
+            hand0Pinch: Float = 0.0,
+            hand1U: Float = 0.5,
+            hand1V: Float = 0.5,
+            hand1Pinch: Float = 0.0
+        ) {
+            self.count = count
+            self.gesture = gesture
+            self.targetPanel = targetPanel
+            self.progressPct = progressPct
+            self.hand0U = hand0U
+            self.hand0V = hand0V
+            self.hand0Pinch = hand0Pinch
+            self.hand1U = hand1U
+            self.hand1V = hand1V
+            self.hand1Pinch = hand1Pinch
+        }
     }
 
     public enum WorkspaceLayoutMode: UInt32, Equatable {
@@ -209,6 +266,57 @@ public enum SpatialProtocol {
         seq: UInt32 = 0
     ) -> Data {
         pack(type: .audioData, panelId: 0, flags: 0, seq: seq, payload: pcmData)
+    }
+
+    public static func setHandTrackingPacket(
+        enabled: Bool,
+        targetFps: UInt8 = 20,
+        jpegQuality: UInt8 = 55,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 4)
+        payload.append(targetFps)
+        payload.append(jpegQuality)
+        payload.append(0)
+        payload.append(0)
+        return pack(
+            type: .setHandTracking,
+            panelId: 0,
+            flags: enabled ? 1 : 0,
+            seq: seq,
+            payload: payload
+        )
+    }
+
+    public static func handOverlayPacket(
+        _ state: HandOverlayState,
+        seq: UInt32 = 0
+    ) -> Data {
+        var payload = Data(capacity: 28)
+        payload.append(state.count)
+        payload.append(state.gesture.rawValue)
+        payload.append(state.targetPanel)
+        payload.append(state.progressPct)
+        appendLE(&payload, state.hand0U.bitPattern)
+        appendLE(&payload, state.hand0V.bitPattern)
+        appendLE(&payload, state.hand0Pinch.bitPattern)
+        appendLE(&payload, state.hand1U.bitPattern)
+        appendLE(&payload, state.hand1V.bitPattern)
+        appendLE(&payload, state.hand1Pinch.bitPattern)
+        return pack(type: .handOverlay, panelId: 0, flags: 0, seq: seq, payload: payload)
+    }
+
+    public static func parseHandCameraFrame(header: Data, payload: Data) -> HandCameraFrame? {
+        guard header.count >= headerSize, payload.count > 8 else { return nil }
+        let m = readUInt16LE(header, offset: 0)
+        guard m == magic, header[2] == MsgType.handCameraFrame.rawValue else { return nil }
+        let seq = readUInt32LE(header, offset: 12)
+        let w = readUInt16LE(payload, offset: 0)
+        let h = readUInt16LE(payload, offset: 2)
+        let rot = readUInt16LE(payload, offset: 4)
+        let flags = readUInt16LE(payload, offset: 6)
+        let jpeg = payload.subdata(in: 8..<payload.count)
+        return HandCameraFrame(seq: seq, width: w, height: h, rotationDeg: rot, flags: flags, jpegData: jpeg)
     }
 
     public static func parsePong(header: Data, payload: Data) -> PongTelemetry? {

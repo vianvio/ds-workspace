@@ -14,6 +14,7 @@ final class SpatialStreamClient {
 
     var onStateChanged: ((State) -> Void)?
     var onTelemetry: ((SpatialProtocol.PongTelemetry) -> Void)?
+    var onHandCameraFrame: ((SpatialProtocol.HandCameraFrame) -> Void)?
 
     private let stateLock = NSLock()
     private let sendQueue = DispatchQueue(label: "dev.dsworkspace.spatial.send", qos: .userInteractive)
@@ -273,15 +274,21 @@ final class SpatialStreamClient {
                     | (UInt32(hdrBuf[9]) << 8)
                     | (UInt32(hdrBuf[10]) << 16)
                     | (UInt32(hdrBuf[11]) << 24))
-                if payLen > 65536 { break }
+                if payLen > 512 * 1024 { break }
                 var payBuf = [UInt8](repeating: 0, count: payLen)
                 if payLen > 0 && !self.recvExact(fd: fd, into: &payBuf, count: payLen) {
                     break
                 }
-                if let pong = SpatialProtocol.parsePong(header: hdrData, payload: Data(payBuf)) {
+                let msgType = hdrBuf[2]
+                if msgType == SpatialProtocol.MsgType.pong.rawValue,
+                   let pong = SpatialProtocol.parsePong(header: hdrData, payload: Data(payBuf)) {
                     DispatchQueue.main.async { [weak self] in
                         self?.onTelemetry?(pong)
                     }
+                } else if msgType == SpatialProtocol.MsgType.handCameraFrame.rawValue,
+                          let frame = SpatialProtocol.parseHandCameraFrame(header: hdrData, payload: Data(payBuf)) {
+                    // Hand off directly to Vision ANE queue without touching MainActor
+                    self.onHandCameraFrame?(frame)
                 }
             }
             if !self.stopRequested {
@@ -356,6 +363,18 @@ final class SpatialStreamClient {
         let pkt = SpatialProtocol.audioConfigPacket(
             sampleRate: sampleRate, channels: channels, bitsPerSample: bitsPerSample, seq: nextSeq()
         )
+        sendControlPacket(pkt)
+    }
+
+    func sendSetHandTracking(enabled: Bool, targetFps: UInt8 = 20, jpegQuality: UInt8 = 55) {
+        let pkt = SpatialProtocol.setHandTrackingPacket(
+            enabled: enabled, targetFps: targetFps, jpegQuality: jpegQuality, seq: nextSeq()
+        )
+        sendControlPacket(pkt)
+    }
+
+    func sendHandOverlay(_ state: SpatialProtocol.HandOverlayState) {
+        let pkt = SpatialProtocol.handOverlayPacket(state, seq: nextSeq())
         sendControlPacket(pkt)
     }
 

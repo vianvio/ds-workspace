@@ -9,7 +9,9 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
+import android.graphics.YuvImage;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
@@ -27,7 +29,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.util.Log;
+import android.util.Range;
 import android.util.Size;
 import android.view.KeyEvent;
 import android.view.Surface;
@@ -36,12 +40,12 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.WindowManager;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Pure native OpenXR 6DoF Spatial Workspace Activity for INMO Future.
@@ -76,12 +80,11 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     private native void nativeStop();
     private native void nativeRecenter();
     private native void nativeNotifyVideoReady(int panelId, float aspectRatio);
+    private native void nativeSendHandCameraFrame(int width, int height, int rotationDeg, byte[] jpegBytes);
 
     private final PanelDecoderSlot[] decoderSlots = new PanelDecoderSlot[MAX_PANELS];
     private final AudioPlayerSlot audioPlayer = new AudioPlayerSlot();
-    private final AtomicBoolean cameraProbeStarted = new AtomicBoolean(false);
-    private HandlerThread cameraThread;
-    private Handler cameraHandler;
+    private final HandCameraStreamer handCamera = new HandCameraStreamer();
 
     private SurfaceView surfaceView;
     private Surface activeSurface;
@@ -156,7 +159,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     protected void onDestroy() {
         Log.i(TAG_XR, "SpatialActivity onDestroy — final cleanup");
         stopEngineCleanly();
-        stopCameraThread();
+        handCamera.stopAndShutdown();
         super.onDestroy();
     }
 
@@ -189,6 +192,7 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     }
 
     private void stopEngineCleanly() {
+        handCamera.stop();
         if (engineStarted) {
             nativeStop();
             engineStarted = false;
@@ -296,14 +300,18 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
         });
     }
 
+    /** Called on TCP receiver thread when Mac hub toggles Phase 3 hand tracking. */
+    public void onNativeSetHandTracking(boolean enabled, int targetFps, int jpegQuality) {
+        if (enabled) {
+            handCamera.start(targetFps, jpegQuality);
+        } else {
+            handCamera.stop();
+        }
+    }
+
     /** Called once on GL/XR thread when OpenXR session reaches FOCUSED state. */
     public void onNativeSixDofFocused() {
-        if (!cameraProbeStarted.compareAndSet(false, true)) return;
-        Log.i(TAG_CAM, "6DoF FOCUSED reached — scheduling Phase 3 Camera2 concurrency PoC in 2.5s");
-        cameraThread = new HandlerThread("DSWCameraProbe");
-        cameraThread.start();
-        cameraHandler = new Handler(cameraThread.getLooper());
-        cameraHandler.postDelayed(this::runCameraConcurrencyProbe, 2500);
+        Log.i(TAG_CAM, "6DoF FOCUSED reached — 16MP HandCameraStreamer standing by on demand");
     }
 
     // -------------------------------------------------------------------------
@@ -601,182 +609,326 @@ public class SpatialActivity extends Activity implements SurfaceHolder.Callback 
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3 De-Risking PoC: 16MP Camera2 Concurrency While OpenXR SixDof Runs
+    // Phase 3: Concurrent 16MP Camera2 -> Low-Latency 640x480 JPEG Hand Streamer
     // -------------------------------------------------------------------------
 
-    private void runCameraConcurrencyProbe() {
-        try {
-            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-                Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: NO_PERMISSION (grant via adb shell pm grant dev.dsworkspace.spatial android.permission.CAMERA)");
-                return;
-            }
-            CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
-            if (cm == null) {
-                Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: NO_CAMERA_MANAGER");
-                return;
-            }
+    private final class HandCameraStreamer {
+        private static final int CAP_W = 640;
+        private static final int CAP_H = 480;
 
-            String[] ids = cm.getCameraIdList();
-            Log.i(TAG_CAM, "Camera2 enumerated " + ids.length + " camera(s) while OpenXR SixDof is active:");
-            String targetId = null;
-            for (String id : ids) {
-                CameraCharacteristics cc = cm.getCameraCharacteristics(id);
-                Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
-                Size pixelArray = cc.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
-                Log.i(TAG_CAM, "  cameraId=" + id + " facing=" + facing + " pixelArray=" + pixelArray);
-                if (targetId == null) {
-                    targetId = id;
+        private final Object lock = new Object();
+        private HandlerThread thread;
+        private Handler handler;
+        private CameraDevice device;
+        private CameraCaptureSession session;
+        private ImageReader reader;
+        private boolean active = false;
+        private int sensorOrientation = 0;
+        private long minIntervalMs = 50;
+        private int jpegQuality = 55;
+        private long lastEmitMs = 0;
+        private long streamedCount = 0;
+        private byte[] nv21Buf;
+        private byte[] uRowTmp;
+        private byte[] vRowTmp;
+        private final ByteArrayOutputStream jpegOut = new ByteArrayOutputStream(32 * 1024);
+
+        void start(int targetFps, int quality) {
+            synchronized (lock) {
+                // Subtract small jitter margin so 24fps sensor frames (~41.7ms) don't beat-alias to 12fps!
+                long rawInterval = 1000L / Math.max(5, Math.min(30, targetFps));
+                minIntervalMs = Math.max(25L, rawInterval - 12L);
+                jpegQuality = Math.max(25, Math.min(85, quality));
+                if (active) {
+                    Log.i(TAG_CAM, "HandCameraStreamer updated: fps=" + targetFps + " q=" + jpegQuality);
+                    return;
+                }
+                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                    Log.w(TAG_CAM, "CAMERA permission missing; cannot start HandCameraStreamer");
+                    return;
+                }
+                ensureThreadLocked();
+                active = true;
+                streamedCount = 0;
+                lastEmitMs = 0;
+                handler.post(this::openCameraOnCamThread);
+            }
+        }
+
+        void stop() {
+            synchronized (lock) {
+                if (!active && device == null && session == null && reader == null) return;
+                active = false;
+                if (handler != null) {
+                    handler.post(this::closeCameraOnCamThread);
+                } else {
+                    closeCameraOnCamThread();
                 }
             }
-            if (targetId == null) {
-                Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: NO_CAMERAS_FOUND");
-                return;
+        }
+
+        void stopAndShutdown() {
+            stop();
+            synchronized (lock) {
+                if (thread != null) {
+                    thread.quitSafely();
+                    thread = null;
+                    handler = null;
+                }
             }
+        }
 
-            final String chosenId = targetId;
-            final ImageReader reader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2);
-            final AtomicInteger frameCount = new AtomicInteger(0);
-            final CameraDevice[] openDevice = new CameraDevice[1];
-            final CameraCaptureSession[] openSession = new CameraCaptureSession[1];
+        private void ensureThreadLocked() {
+            if (thread == null) {
+                thread = new HandlerThread("DSWHandCam");
+                thread.start();
+                handler = new Handler(thread.getLooper());
+            }
+        }
 
-            Runnable cleanup = () -> {
-                try { if (openSession[0] != null) openSession[0].close(); } catch (Exception ignored) {}
-                try { if (openDevice[0] != null) openDevice[0].close(); } catch (Exception ignored) {}
-                try { reader.close(); } catch (Exception ignored) {}
-            };
+        private void openCameraOnCamThread() {
+            synchronized (lock) {
+                if (!active) return;
+                if (device != null) return;
+            }
+            try {
+                CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                if (cm == null) return;
+                String[] ids = cm.getCameraIdList();
+                if (ids.length == 0) return;
 
-            reader.setOnImageAvailableListener(r -> {
-                Image img = null;
-                try {
-                    img = r.acquireLatestImage();
-                    if (img != null) {
-                        int n = frameCount.incrementAndGet();
-                        if (n == 1) {
-                            Log.i(TAG_CAM, "Camera2 first frame received! " + img.getWidth() + "x" + img.getHeight()
-                                    + " ts=" + img.getTimestamp());
+                String chosenId = ids[0];
+                int orient = 0;
+                Range<Integer> bestFps = null;
+                for (String id : ids) {
+                    CameraCharacteristics cc = cm.getCameraCharacteristics(id);
+                    Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                    if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                        chosenId = id;
+                        Integer so = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                        orient = (so != null) ? so : 0;
+                        Range<Integer>[] ranges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                        if (ranges != null) {
+                            for (Range<Integer> r : ranges) {
+                                if (r.getUpper() == 24 && r.getLower() >= 15) {
+                                    bestFps = r;
+                                    break;
+                                }
+                                if (bestFps == null && r.getUpper() == 30) {
+                                    bestFps = r;
+                                }
+                            }
                         }
-                        if (n >= 5) {
-                            Log.i(TAG_CAM, "DSW_CAM_POC_RESULT: SUCCESS cameraId=" + chosenId
-                                    + " frames=" + n + " simultaneous_with_6DoF=true");
-                            cleanup.run();
+                        break;
+                    }
+                }
+
+                final Range<Integer> chosenFps = bestFps;
+                final ImageReader newReader = ImageReader.newInstance(CAP_W, CAP_H, ImageFormat.YUV_420_888, 2);
+                synchronized (lock) {
+                    if (!active) {
+                        newReader.close();
+                        return;
+                    }
+                    sensorOrientation = orient;
+                    reader = newReader;
+                    if (nv21Buf == null || nv21Buf.length != CAP_W * CAP_H * 3 / 2) {
+                        nv21Buf = new byte[CAP_W * CAP_H * 3 / 2];
+                    }
+                }
+
+                newReader.setOnImageAvailableListener(this::onImageAvailable, handler);
+                Log.i(TAG_CAM, "Opening Camera2 id=" + chosenId + " (" + CAP_W + "x" + CAP_H
+                        + " orient=" + orient + " fps=" + chosenFps + ") for Phase 3 hand tracking...");
+                cm.openCamera(chosenId, new CameraDevice.StateCallback() {
+                    @Override
+                    public void onOpened(CameraDevice cam) {
+                        synchronized (lock) {
+                            if (!active || reader == null) {
+                                cam.close();
+                                return;
+                            }
+                            device = cam;
+                        }
+                        try {
+                            CaptureRequest.Builder req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                            req.addTarget(newReader.getSurface());
+                            req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+                            req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+                            if (chosenFps != null) {
+                                req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenFps);
+                            }
+                            cam.createCaptureSession(
+                                    Collections.singletonList(newReader.getSurface()),
+                                    new CameraCaptureSession.StateCallback() {
+                                        @Override
+                                        public void onConfigured(CameraCaptureSession s) {
+                                            synchronized (lock) {
+                                                if (!active || device == null) {
+                                                    s.close();
+                                                    return;
+                                                }
+                                                session = s;
+                                            }
+                                            try {
+                                                s.setRepeatingRequest(req.build(), null, handler);
+                                                Log.i(TAG_CAM, "HandCameraStreamer repeating capture started!");
+                                            } catch (Exception e) {
+                                                Log.e(TAG_CAM, "setRepeatingRequest failed: " + e.getMessage());
+                                                closeCameraOnCamThread();
+                                            }
+                                        }
+
+                                        @Override
+                                        public void onConfigureFailed(CameraCaptureSession s) {
+                                            Log.e(TAG_CAM, "HandCameraStreamer session configure failed");
+                                            closeCameraOnCamThread();
+                                        }
+                                    },
+                                    handler
+                            );
+                        } catch (Exception e) {
+                            Log.e(TAG_CAM, "HandCameraStreamer createCaptureSession error: " + e.getMessage());
+                            closeCameraOnCamThread();
                         }
                     }
-                } finally {
-                    if (img != null) img.close();
-                }
-            }, cameraHandler);
 
-            // Watchdog timeout (6 seconds)
-            cameraHandler.postDelayed(() -> {
-                if (frameCount.get() < 5) {
-                    Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: TIMEOUT cameraId=" + chosenId
-                            + " frames=" + frameCount.get());
-                    cleanup.run();
-                }
-            }, 6000);
+                    @Override
+                    public void onDisconnected(CameraDevice cam) {
+                        Log.w(TAG_CAM, "HandCameraStreamer camera disconnected");
+                        closeCameraOnCamThread();
+                    }
 
-            Log.i(TAG_CAM, "Opening Camera2 id=" + chosenId + " concurrently with active OpenXR 6DoF...");
-            cm.openCamera(chosenId, new ProbeCameraCallback(chosenId, reader, openDevice, openSession, cleanup), cameraHandler);
-
-        } catch (CameraAccessException e) {
-            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: CAMERA_ACCESS_EXCEPTION reason=" + e.getReason()
-                    + " msg=" + e.getMessage());
-        } catch (Exception e) {
-            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: EXCEPTION " + e.getMessage(), e);
-        }
-    }
-
-    private final class ProbeCameraCallback extends CameraDevice.StateCallback {
-        private final String chosenId;
-        private final ImageReader reader;
-        private final CameraDevice[] openDevice;
-        private final CameraCaptureSession[] openSession;
-        private final Runnable cleanup;
-
-        ProbeCameraCallback(
-                String chosenId,
-                ImageReader reader,
-                CameraDevice[] openDevice,
-                CameraCaptureSession[] openSession,
-                Runnable cleanup
-        ) {
-            this.chosenId = chosenId;
-            this.reader = reader;
-            this.openDevice = openDevice;
-            this.openSession = openSession;
-            this.cleanup = cleanup;
-        }
-
-        @Override
-        public void onOpened(CameraDevice camera) {
-            openDevice[0] = camera;
-            Log.i(TAG_CAM, "Camera2 onOpened(" + chosenId + ") succeeded!");
-            try {
-                CaptureRequest.Builder req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                req.addTarget(reader.getSurface());
-                camera.createCaptureSession(
-                        Collections.singletonList(reader.getSurface()),
-                        new ProbeSessionCallback(req, openSession, cleanup),
-                        cameraHandler
-                );
-            } catch (CameraAccessException e) {
-                Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: CREATE_SESSION_FAIL " + e.getMessage());
-                cleanup.run();
+                    @Override
+                    public void onError(CameraDevice cam, int error) {
+                        Log.e(TAG_CAM, "HandCameraStreamer camera error=" + error);
+                        closeCameraOnCamThread();
+                    }
+                }, handler);
+            } catch (Exception e) {
+                Log.e(TAG_CAM, "HandCameraStreamer open failed: " + e.getMessage());
+                closeCameraOnCamThread();
             }
         }
 
-        @Override
-        public void onDisconnected(CameraDevice camera) {
-            Log.w(TAG_CAM, "DSW_CAM_POC_RESULT: DISCONNECTED cameraId=" + chosenId);
-            cleanup.run();
+        private void closeCameraOnCamThread() {
+            CameraCaptureSession s;
+            CameraDevice d;
+            ImageReader r;
+            synchronized (lock) {
+                s = session; session = null;
+                d = device; device = null;
+                r = reader; reader = null;
+            }
+            try { if (s != null) s.close(); } catch (Exception ignored) {}
+            try { if (d != null) d.close(); } catch (Exception ignored) {}
+            try { if (r != null) r.close(); } catch (Exception ignored) {}
+            Log.i(TAG_CAM, "HandCameraStreamer stopped and camera released cleanly.");
         }
 
-        @Override
-        public void onError(CameraDevice camera, int error) {
-            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: ERROR code=" + error + " cameraId=" + chosenId);
-            cleanup.run();
-        }
-    }
-
-    private final class ProbeSessionCallback extends CameraCaptureSession.StateCallback {
-        private final CaptureRequest.Builder req;
-        private final CameraCaptureSession[] openSession;
-        private final Runnable cleanup;
-
-        ProbeSessionCallback(
-                CaptureRequest.Builder req,
-                CameraCaptureSession[] openSession,
-                Runnable cleanup
-        ) {
-            this.req = req;
-            this.openSession = openSession;
-            this.cleanup = cleanup;
-        }
-
-        @Override
-        public void onConfigured(CameraCaptureSession session) {
-            openSession[0] = session;
+        private void onImageAvailable(ImageReader r) {
+            Image img = null;
             try {
-                session.setRepeatingRequest(req.build(), null, cameraHandler);
-                Log.i(TAG_CAM, "Camera2 repeating preview started!");
-            } catch (CameraAccessException e) {
-                Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: PREVIEW_FAIL " + e.getMessage());
-                cleanup.run();
+                img = r.acquireLatestImage();
+                if (img == null) return;
+                long nowMs = SystemClock.elapsedRealtime();
+                int q;
+                int rot;
+                byte[] nv21;
+                synchronized (lock) {
+                    if (!active) return;
+                    if (nowMs - lastEmitMs < minIntervalMs) return;
+                    lastEmitMs = nowMs;
+                    q = jpegQuality;
+                    rot = sensorOrientation;
+                    nv21 = nv21Buf;
+                }
+                int w = img.getWidth();
+                int h = img.getHeight();
+                if (nv21 == null || nv21.length < w * h * 3 / 2) return;
+                if (!yuv420ToNv21(img, nv21)) return;
+
+                jpegOut.reset();
+                YuvImage yuv = new YuvImage(nv21, ImageFormat.NV21, w, h, null);
+                yuv.compressToJpeg(new Rect(0, 0, w, h), q, jpegOut);
+                byte[] jpegBytes = jpegOut.toByteArray();
+                if (jpegBytes.length > 0) {
+                    nativeSendHandCameraFrame(w, h, rot, jpegBytes);
+                    streamedCount++;
+                    if (streamedCount == 1 || (streamedCount % 200 == 0)) {
+                        Log.i(TAG_CAM, "Streamed hand frame #" + streamedCount + ": " + w + "x" + h
+                                + " rot=" + rot + " jpeg=" + jpegBytes.length + "B");
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG_CAM, "Hand frame encode error: " + t.getMessage());
+            } finally {
+                if (img != null) img.close();
             }
         }
 
-        @Override
-        public void onConfigureFailed(CameraCaptureSession session) {
-            Log.e(TAG_CAM, "DSW_CAM_POC_RESULT: SESSION_CONFIGURE_FAILED");
-            cleanup.run();
-        }
-    }
+        private boolean yuv420ToNv21(Image img, byte[] out) {
+            Image.Plane[] planes = img.getPlanes();
+            if (planes == null || planes.length < 3) return false;
+            int w = img.getWidth();
+            int h = img.getHeight();
+            int ySize = w * h;
 
-    private void stopCameraThread() {
-        if (cameraThread != null) {
-            cameraThread.quitSafely();
-            cameraThread = null;
-            cameraHandler = null;
+            ByteBuffer yBuf = planes[0].getBuffer();
+            ByteBuffer uBuf = planes[1].getBuffer();
+            ByteBuffer vBuf = planes[2].getBuffer();
+            int yRowStride = planes[0].getRowStride();
+            int uRowStride = planes[1].getRowStride();
+            int vRowStride = planes[2].getRowStride();
+            int uPixStride = planes[1].getPixelStride();
+            int vPixStride = planes[2].getPixelStride();
+
+            // Copy Y plane
+            int dst = 0;
+            if (yRowStride == w) {
+                yBuf.position(0);
+                yBuf.get(out, 0, ySize);
+                dst = ySize;
+            } else {
+                for (int row = 0; row < h; row++) {
+                    yBuf.position(row * yRowStride);
+                    yBuf.get(out, dst, w);
+                    dst += w;
+                }
+            }
+
+            // Copy interleaved VU (NV21) using bulk row reads (320x fewer ByteBuffer JNI crossings)
+            int halfH = h / 2;
+            int halfW = w / 2;
+            int vRowSpan = (halfW - 1) * vPixStride + 1;
+            int uRowSpan = (halfW - 1) * uPixStride + 1;
+            if (vRowTmp == null || vRowTmp.length < vRowSpan) vRowTmp = new byte[vRowSpan];
+            if (uRowTmp == null || uRowTmp.length < uRowSpan) uRowTmp = new byte[uRowSpan];
+            int vLim = vBuf.limit();
+            int uLim = uBuf.limit();
+            for (int row = 0; row < halfH; row++) {
+                int vOff = row * vRowStride;
+                int uOff = row * uRowStride;
+                int vAvail = Math.max(0, Math.min(vRowSpan, vLim - vOff));
+                int uAvail = Math.max(0, Math.min(uRowSpan, uLim - uOff));
+                if (vAvail > 0) {
+                    vBuf.position(vOff);
+                    vBuf.get(vRowTmp, 0, vAvail);
+                }
+                if (uAvail > 0) {
+                    uBuf.position(uOff);
+                    uBuf.get(uRowTmp, 0, uAvail);
+                }
+                int vi = 0;
+                int ui = 0;
+                for (int col = 0; col < halfW; col++) {
+                    out[dst++] = (vi < vAvail) ? vRowTmp[vi] : (byte) 128;
+                    out[dst++] = (ui < uAvail) ? uRowTmp[ui] : (byte) 128;
+                    vi += vPixStride;
+                    ui += uPixStride;
+                }
+            }
+            return true;
         }
     }
 }

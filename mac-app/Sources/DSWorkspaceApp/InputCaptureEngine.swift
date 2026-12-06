@@ -44,6 +44,7 @@ final class InputCaptureEngine {
         case rollCW
         case alignCurvedArc
         case alignFlatWall
+        case toggleHandGesture
     }
 
     var onCaptureChanged: ((Bool) -> Void)?
@@ -321,8 +322,9 @@ final class InputCaptureEngine {
                 case 40:      action = .pitchDown       // K
                 case 32:      action = .rollCCW         // U
                 case 31:      action = .rollCW          // O
-                case 29:      action = .alignCurvedArc  // 0
-                case 42:      action = .alignFlatWall   // \
+                case 29:      action = .alignCurvedArc     // 0
+                case 42:      action = .alignFlatWall      // \
+                case 4:       action = .toggleHandGesture  // H
                 default:      action = nil
                 }
                 if let action, handler(action) {

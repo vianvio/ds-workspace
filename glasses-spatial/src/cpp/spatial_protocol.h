@@ -35,6 +35,9 @@ enum SpatialMsgType : uint8_t {
     MSG_VIDEO_FRAME      = 0x21, // flags: bit0=keyframe; payload: raw Annex-B H.264/HEVC access unit
     MSG_AUDIO_CONFIG     = 0x22, // payload: uint32 sampleRate, uint16 channels, uint16 bitsPerSample (PCM S16LE)
     MSG_AUDIO_DATA       = 0x23, // payload: interleaved 16-bit little-endian PCM stereo audio chunk
+    MSG_SET_HAND_TRACKING = 0x30, // flags: bit0=enabled; payload: uint8 targetFps, uint8 jpegQuality, uint16 reserved
+    MSG_HAND_CAMERA_FRAME = 0x31, // Glasses -> Mac; payload: uint16 width, uint16 height, uint16 rotationDeg, uint16 flags + JPEG bytes
+    MSG_HAND_OVERLAY     = 0x32, // Mac -> Glasses (28B): uint8 count, uint8 gestureState, uint8 targetPanel, uint8 progressPct, 6 floats (h0u,h0v,h0p,h1u,h1v,h1p)
 };
 
 } // namespace dsw

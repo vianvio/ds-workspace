@@ -420,6 +420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.spatialController.alignWorkspace(.curvedArc)
                 case .alignFlatWall:
                     self.spatialController.alignWorkspace(.flatWall)
+                case .toggleHandGesture:
+                    self.spatialController.toggleHandGestureTracking()
                 }
             }
             return true
@@ -464,6 +466,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         spatialController.onToast = { [weak self] msg in
             self?.hud.show(title: "🧊 6DoF 空间", subtitle: msg, accent: .systemCyan, duration: 1.8)
+        }
+
+        spatialController.onHandStats = { stats in
+            AppLog.info(String(
+                format: "HandVision frame=#%llu infer=%.2fms hands=%d gesture=%d",
+                stats.framesProcessed, stats.lastInferenceMs, stats.detectedHands, stats.gesture.rawValue
+            ))
         }
     }
 
@@ -809,6 +818,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         muteMacItem.isEnabled = spatialController.audioStreamingEnabled
         spatialHubMenu.addItem(muteMacItem)
 
+        // Phase 3: First-Person 16MP Camera + Apple Vision ANE Hand Gestures
+        let handItem = NSMenuItem(
+            title: "🖐️ 第一视角手势交互（捏合拖拽 / 双手缩放 · ⌃⌥⌘H）",
+            action: #selector(onToggleHandGesture),
+            keyEquivalent: ""
+        )
+        handItem.target = self
+        handItem.state = spatialController.handGestureEnabled ? .on : .off
+        spatialHubMenu.addItem(handItem)
+
         spatialHubMenu.addItem(NSMenuItem.separator())
 
         // Per-panel source assignment submenus (Panel 0..3)
@@ -1003,6 +1022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func onSelectRenderModeOpenXR6DoF() { spatialController.setRenderMode(.openXR6DoF3D) }
     @objc private func onToggleSpatialAudio()         { spatialController.toggleAudioStreaming() }
     @objc private func onToggleMuteMacSpeakers()      { spatialController.toggleMuteMacOnAudioStream() }
+    @objc private func onToggleHandGesture()          { spatialController.toggleHandGestureTracking() }
 
     @objc private func onSelectVirtualDisplayPreset(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,

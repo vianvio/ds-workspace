@@ -16,13 +16,15 @@
 - **Phase 1 · v0.2–v0.4（已完成）**：原生 macOS 菜单栏 App (`DSWorkspace.app`) + 无窗口「通用控制」键鼠/中文输入桥
   - 50KB 零依赖 ARM64 静态守护进程 `glasses-agent` + 5KB 常驻 Binder 桥 `dsw-bridge.jar`：运行于眼镜 ADB shell（免 Root），通过 `/dev/uhid` 注册物理键鼠与 Consumer 导航键，并支持 **Wi-Fi 局域网直连（UDP+TCP，64-bit 随机会话 token 鉴权，WMM QoS）** 与 ADB 隧道自动回退
   - 原生 Swift 菜单栏 App：全局 `CGEventTap` 监听 **双击右 `Option`**，一键无窗口切入 INMO Future 控制（紧急键 `Ctrl + Esc`）；支持 **`Cmd + I` / `Ctrl + Space` Mac 原生中文输入法直通眼镜（0.28ms Binder）**、**`Cmd + V` 跨端中文剪贴板粘贴**、以及 Apple Development 本地证书自动稳定签名
-- **Phase 2（已完成实机验证）**：纯原生 **OpenXR `SixDof` + OpenGL ES 3** 6DoF 空间多屏工作站（Mac 虚拟扩展屏 + 多台 RustDesk 远程桌面）
-  - 零 Unity 依赖、仅 3.0 MB 的纯 C++20/JNI 原生 Android OpenXR + GLES3 客户端（`glasses-spatial/`），直接对接 INMO Future 标准 Khronos OpenXR 运行时（`InmoXRRuntime v1.1.58` + `XR_INMO_tracking_control` `SixDof=0` 硬件视觉 VIO，每眼原生 `960×1080` 高清渲染），彻底解决原生桌面纯 IMU 漂移
-  - 零拷贝 `MediaCodec (KEY_LOW_LATENCY=1) → SurfaceTexture → GL_TEXTURE_EXTERNAL_OES` 硬件解码（SM6450P 实测首帧 3ms 硬解出图）
-  - Mac 端原生 `CGVirtualDisplay` 无头虚拟扩展屏 + `ScreenCaptureKit`（同时支持 Mac 虚拟屏与单个 **RustDesk** 远程桌面窗口捕获）+ Apple Silicon `VideoToolbox` 60FPS H.264 硬件编码，局域网直连 TCP `27300` 推流
-  - 每块屏幕独立 6DoF 空间悬停、自由 3D 摆放、连续无级缩放、Z 轴纵深自由拉近/推远、以及视线跳焦（Mac 原生键鼠 / 中文输入法 / 120Hz 双指触控板滚动直达）
-- **Phase 3（硬件可行性 PoC 已通过）**：第一视角 16MP 摄像头手势交互
-  - 实机并发验证通过：在 OpenXR `SixDof` 全速运行期间，Camera2 成功打开 16MP 居中摄像头（`cameraId=0`, `4656×3496`）并持续并发出帧（`simultaneous_with_6DoF=true`），零抢占冲突！
+- **Phase 2（已完成实机验证）**：纯原生 **OpenXR `SixDof` + OpenGL ES 3** 6DoF 空间多屏工作站（Mac 虚拟扩展屏 + 多台 RustDesk 远程桌面 + 48kHz 立体声音频）
+  - 零 Unity 依赖、仅 3.0 MB 的纯 C++20/JNI 原生 Android OpenXR + GLES3 客户端（`glasses-spatial/`），直接对接 INMO Future 标准 Khronos OpenXR 运行时（`InmoXRRuntime v1.1.58` + `XR_INMO_tracking_control` `SixDof=0` 硬件视觉 VIO + `XR_INMO_display_control` FPGA 满像素 `1920×1080` 双块无缝直出，反解 `1.20×` 过扫实现 0px 零接缝 1:1 锐利点对点清晰度），彻底解决原生桌面漂移与半宽模糊
+  - 零拷贝 `MediaCodec (KEY_LOW_LATENCY=1) → SurfaceTexture → GL_TEXTURE_EXTERNAL_OES` 硬件解码（SM6450P 实测首帧 3ms 硬解出图）+ 4-tap 旋转网格 SSAA/CAS 锐化
+  - Mac 端原生 `CGVirtualDisplay`（2× Retina HiDPI）+ `ScreenCaptureKit`（同时支持 Mac 虚拟屏、单个 **RustDesk** 窗口及系统 48kHz 立体声音频同步，免装虚拟声卡驱动）+ Apple Silicon `VideoToolbox` 60FPS H.264 硬件编码，局域网直连 TCP `27300` 推流
+  - 每块屏幕独立 6DoF 空间悬停、弧形/纯平面一键齐平对齐、独立 Yaw/Pitch/Roll 转角调节、连续无级缩放、Z 轴纵深自由拉近/推远、以及视线跳焦（Mac 原生键鼠 / 中文输入法 / 120Hz 双指触控板滚动直达）
+- **Phase 3（已完成实机验证）**：第一视角 16MP 摄像头手势交互（零眼镜端发热 · Apple Silicon 神经引擎毫秒级推理）
+  - 眼镜端在 OpenXR `SixDof` 全速运行期间，按需开启 16MP 居中超广角摄像头（`cameraId=0`, `92.2°×75.9° FoV`），实机验证 **`640×480 @ 24.8 FPS`** 并发稳定回传（平均 17.7 KB/帧，关闭或断连自动释放摄像头零额外耗电）
+  - Mac 端采用原生 Apple Vision（`VNDetectHumanHandPoseRequest`）运行于 Apple Silicon ANE（实机稳态 **`~6.0 ms/帧`**，免下载任何第三方模型），实现滞回防抖的 **单手捏合拖拽（XY 移动 + 前后推拉 Z 轴纵深）**、**双手捏合无级缩放**、以及 **张掌稳停 0.9s 一键回正**
+  - 眼镜端 OpenGL ES 3 光学加法渲染实时 **AR 手势光环与双手缩放连线 HUD**（`⌃⌥⌘H` 或菜单一键开关）
 
 ---
 
@@ -49,9 +51,11 @@ dsw app               # 启动 macOS 菜单栏 App（双击右 Option + 6DoF 多
 > - **6DoF 空间工作台全局快捷键**（连接 `glasses-spatial` 后随时生效）：
 >   - `⌃⌥⌘ R`：回正全部 6DoF 空间屏幕到当前视野正前方
 >   - `⌃⌥⌘ F`：视线跳焦（Mac 光标/焦点直接跳到你当前注视的虚拟屏或 RustDesk 窗口）
->   - `⌃⌥⌘ [` / `]`：当前注视面板 **Z 轴推远 / 拉近**（`0.65m ~ 4.5m`）
+>   - `⌃⌥⌘ [` / `]` 或 `Q` / `E`：当前注视面板 **Z 轴推远 / 拉近**（`0.65m ~ 4.5m`）
 >   - `⌃⌥⌘ -` / `=`：当前注视面板 **连续无级缩小 / 放大**
->   - `⌃⌥⌘ ←/→/↑/↓`：当前注视面板 **3D 自由摆放移动**
+>   - `⌃⌥⌘ ←/→/↑/↓` 或 `WASD`：当前注视面板 **3D 自由摆放移动**
+>   - `⌃⌥⌘ J/L`（或 `,/.`）/`I/K`/`U/O`：当前注视面板 **偏航 / 俯仰 / 横滚角度微调**；`⌃⌥⌘0` 弧形齐平、`⌃⌥⌘\` 平面一字墙齐平
+>   - `⌃⌥⌘ H`：开关 **第一视角手势交互**（单手捏合拖拽/前后推拉 · 双手捏合缩放 · 张掌稳停回正）
 
 ### 常用命令
 
@@ -96,8 +100,8 @@ ds-workspace/
 ├── config/             # 默认配置模板
 ├── docs/               # 架构设计与 INMO Future (A311) 实测技术笔记
 ├── glasses-agent/      # Phase 1: 眼镜端免 Root UHID 守护进程 + 5KB Binder 桥
-├── glasses-spatial/    # Phase 2: 纯原生 Android OpenXR SixDof + GLES3 空间多屏客户端（开发中）
-├── mac-app/            # Phase 1/2: 原生 Swift macOS 菜单栏 App（双击右 Option + 扩展屏/RustDesk 推流）
+├── glasses-spatial/    # Phase 2/3: 纯原生 Android OpenXR SixDof + GLES3 空间多屏与手势 HUD 客户端
+├── mac-app/            # Phase 1/2/3: 原生 Swift macOS 菜单栏 App（键鼠桥 + 多屏/音频推流 + Apple Vision 手势引擎）
 └── Makefile
 ```
 

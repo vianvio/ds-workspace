@@ -99,5 +99,37 @@ final class SpatialProtocolTests: XCTestCase {
         let adat = SpatialProtocol.audioDataPacket(pcmData: pcm, seq: 46)
         XCTAssertEqual(adat.count, 16 + 4)
         XCTAssertEqual(adat[2], SpatialProtocol.MsgType.audioData.rawValue)
+
+        let hToggle = SpatialProtocol.setHandTrackingPacket(enabled: true, targetFps: 20, jpegQuality: 55, seq: 47)
+        XCTAssertEqual(hToggle.count, 16 + 4)
+        XCTAssertEqual(hToggle[2], SpatialProtocol.MsgType.setHandTracking.rawValue)
+        XCTAssertEqual(hToggle[4], 1)
+        XCTAssertEqual(hToggle[16], 20)
+        XCTAssertEqual(hToggle[17], 55)
+
+        let ov = SpatialProtocol.HandOverlayState(
+            count: 2, gesture: .twoHandScale, targetPanel: 1, progressPct: 50,
+            hand0U: 0.3, hand0V: 0.6, hand0Pinch: 1.0, hand1U: 0.7, hand1V: 0.6, hand1Pinch: 0.9
+        )
+        let hov = SpatialProtocol.handOverlayPacket(ov, seq: 48)
+        XCTAssertEqual(hov.count, 16 + 28)
+        XCTAssertEqual(hov[2], SpatialProtocol.MsgType.handOverlay.rawValue)
+        XCTAssertEqual(hov[16], 2)
+        XCTAssertEqual(hov[17], SpatialProtocol.HandOverlayGesture.twoHandScale.rawValue)
+        XCTAssertEqual(hov[18], 1)
+        XCTAssertEqual(hov[19], 50)
+
+        var camHdr = Data(repeating: 0, count: 16)
+        camHdr[0] = 0x44; camHdr[1] = 0x53
+        camHdr[2] = SpatialProtocol.MsgType.handCameraFrame.rawValue
+        camHdr[12] = 99
+        var camPay = Data([0x80, 0x02, 0xE0, 0x01, 0x00, 0x00, 0x00, 0x00]) // 640x480 rot=0 flags=0
+        camPay.append(contentsOf: [0xFF, 0xD8, 0xFF, 0xD9])
+        let parsedCam = SpatialProtocol.parseHandCameraFrame(header: camHdr, payload: camPay)
+        XCTAssertNotNil(parsedCam)
+        XCTAssertEqual(parsedCam?.width, 640)
+        XCTAssertEqual(parsedCam?.height, 480)
+        XCTAssertEqual(parsedCam?.seq, 99)
+        XCTAssertEqual(parsedCam?.jpegData, Data([0xFF, 0xD8, 0xFF, 0xD9]))
     }
 }

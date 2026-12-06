@@ -82,13 +82,16 @@ final class SpatialWorkspaceController {
     var onTelemetryChanged: ((SpatialProtocol.PongTelemetry) -> Void)?
     var onPanelsUpdated: (() -> Void)?
     var onToast: ((String) -> Void)?
+    var onHandStats: ((HandGestureEngine.Stats) -> Void)?
 
     private(set) var panelSources: [PanelSource] = [.standby, .standby, .standby, .standby]
     private var pipelines: [UInt8: SpatialCapturePipeline] = [:]
     private var virtualDisplays: [Int: DSWVirtualDisplayHandle] = [:]
     private let audioCapture = SpatialAudioCapture()
+    private let handEngine = HandGestureEngine()
     private(set) var audioStreamingEnabled: Bool = true
     private(set) var muteMacOnAudioStream: Bool = false
+    private(set) var handGestureEnabled: Bool = false
     private(set) var lastTelemetry: SpatialProtocol.PongTelemetry?
     private(set) var activePanelId: UInt8 = 0
     private(set) var virtualDisplayPreset: VirtualDisplayPreset = .hidpi1440
@@ -98,6 +101,8 @@ final class SpatialWorkspaceController {
 
     private var pointerSyncTimer: Timer?
     private var lastGazeHoveredPanel: Int32 = -1
+    private let targetPanelLock = NSLock()
+    private var cachedTargetPanel: UInt8 = 0
 
     init() {
         audioCapture.onAudioConfig = { [weak self] sr, ch, bits in
@@ -110,6 +115,36 @@ final class SpatialWorkspaceController {
             self?.onToast?(msg)
         }
 
+        handEngine.preferredPanelProvider = { [weak self] in
+            guard let self else { return 0 }
+            self.targetPanelLock.lock()
+            let pid = self.cachedTargetPanel
+            self.targetPanelLock.unlock()
+            return pid
+        }
+        handEngine.onAction = { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case let .transform(panelId, dx, dy, dz, scale):
+                self.client.sendPanelTransform(panelId: panelId, dx: dx, dy: dy, dz: dz, scale: scale)
+            case .recenter:
+                self.client.sendRecenter()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onToast?("🖐️ 张掌稳停：6DoF 空间屏幕已回正")
+                }
+            }
+        }
+        handEngine.onOverlay = { [weak self] ov in
+            self?.client.sendHandOverlay(ov)
+        }
+        handEngine.onStats = { [weak self] stats in
+            self?.onHandStats?(stats)
+        }
+
+        client.onHandCameraFrame = { [weak self] frame in
+            self?.handEngine.enqueueCameraFrame(frame)
+        }
+
         client.onStateChanged = { [weak self] st in
             guard let self else { return }
             self.onStateChanged?(st)
@@ -120,9 +155,14 @@ final class SpatialWorkspaceController {
                 if self.audioStreamingEnabled {
                     self.audioCapture.start(muteMacSpeakers: self.muteMacOnAudioStream)
                 }
+                if self.handGestureEnabled {
+                    self.handEngine.setEnabled(true)
+                    self.client.sendSetHandTracking(enabled: true, targetFps: 20, jpegQuality: 55)
+                }
             } else if case .disconnected = st {
                 self.stopPointerSync()
                 self.audioCapture.stop()
+                self.handEngine.setEnabled(false)
             }
         }
         client.onTelemetry = { [weak self] pong in
@@ -134,6 +174,10 @@ final class SpatialWorkspaceController {
                 self.activePanelId = UInt8(pong.hoveredPanel)
             }
             self.lastGazeHoveredPanel = pong.hoveredPanel
+            let target = self.targetPanelForManipulation()
+            self.targetPanelLock.lock()
+            self.cachedTargetPanel = target
+            self.targetPanelLock.unlock()
             self.onTelemetryChanged?(pong)
         }
     }
@@ -145,6 +189,10 @@ final class SpatialWorkspaceController {
     func shutdown() {
         stopPointerSync()
         audioCapture.stop()
+        handEngine.setEnabled(false)
+        if client.isConnected {
+            client.sendSetHandTracking(enabled: false)
+        }
         for (_, p) in pipelines { p.stop() }
         pipelines.removeAll()
         for (_, vd) in virtualDisplays { vd.invalidate() }
@@ -406,6 +454,9 @@ final class SpatialWorkspaceController {
     func selectPanel(_ panelId: UInt8) {
         guard panelId < 4 else { return }
         activePanelId = panelId
+        targetPanelLock.lock()
+        cachedTargetPanel = panelId
+        targetPanelLock.unlock()
         let aspect: Float
         if let pipe = pipelines[panelId] {
             aspect = Float(pipe.captureWidth) / Float(max(1, pipe.captureHeight))
@@ -483,6 +534,18 @@ final class SpatialWorkspaceController {
         onToast?(muteMacOnAudioStream
             ? "已开启：串流到眼镜时自动静音 Mac 扬声器"
             : "已关闭：Mac 扬声器恢复同步发声")
+        onPanelsUpdated?()
+    }
+
+    func toggleHandGestureTracking() {
+        handGestureEnabled.toggle()
+        handEngine.setEnabled(handGestureEnabled && client.isConnected)
+        if client.isConnected {
+            client.sendSetHandTracking(enabled: handGestureEnabled, targetFps: 20, jpegQuality: 55)
+        }
+        onToast?(handGestureEnabled
+            ? "🖐️ 已开启手势控制：单手捏合拖拽/推拉 · 双手捏合缩放 · 张掌稳停回正"
+            : "已关闭手势控制（眼镜摄像头已释放省电）")
         onPanelsUpdated?()
     }
 

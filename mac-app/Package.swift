@@ -35,6 +35,8 @@ let package = Package(
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("Vision"),
+                .linkedFramework("ImageIO"),
             ]
         ),
         .testTarget(
